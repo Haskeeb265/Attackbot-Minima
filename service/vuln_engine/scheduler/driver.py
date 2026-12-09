@@ -56,6 +56,7 @@ from ..kernel.verdict import Candidate, Verdict
 from ..memory.anomaly import corroborated
 from ..policy.gate import EffectRequest, PolicyGate
 from ..registry import Registration, TechniqueRegistry
+from ..techniques.common import AimError
 from ..verification import VerificationLayer
 from ..world import novelty
 from ..world import views
@@ -324,6 +325,7 @@ class Engine:
             "probes_for_verifier": 0,
             "probes_refused": 0,
             "probes_failed": 0,
+            "arms_refused": 0,
             "candidates": 0,
             "findings": 0,
             "leads": 0,
@@ -853,7 +855,25 @@ class Engine:
         on the difference), and how many probes *executed* — the receipt's own
         precondition, since an arm nothing ran against was never attempted.
         """
-        specs = technique_probes(registration, hypothesis)
+        try:
+            specs = technique_probes(registration, hypothesis)
+        except AimError as exc:
+            # A declaration the grammar cannot aim at is refused **here**, per
+            # hypothesis: one malformed ``where="url"`` surface must not abort
+            # the engagement. Caught narrowly — ``AimError`` is a builder
+            # refusal, never a bug being swallowed — and recorded as a decision
+            # in the log, because the arm was armed and then refused.
+            counts["arms_refused"] += 1
+            self.log.append(
+                EVENT_NOTE,
+                at=self.clock(),
+                stage="arm.refused",
+                arm=f"{registration.name}@{hypothesis.surface.key}",
+                technique=registration.name,
+                reason="aim_error",
+                detail=str(exc),
+            )
+            return [], 0, 0
         counts["probes"] += len(specs)
         observations: list[Observation] = []
         failures = 0

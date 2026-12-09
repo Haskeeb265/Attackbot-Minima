@@ -22,6 +22,7 @@ asserts.  The rules the whole file follows:
 
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -109,6 +110,13 @@ class MergeResult:
     #: ``ScopeEngine.add_resolved_address``) — the bridge that let the target's
     #: own addresses reach the policy at all.
     dns_scoped_addresses: int = 0
+    #: URL nodes whose host is outside the target's scope, by host.  The scoped
+    #: graph drops them (``_partition_foreign_urls``); the count is the receipt.
+    foreign_urls_dropped: dict[str, int] = field(default_factory=dict)
+    #: Edges removed because one end was a dropped foreign URL, by edge type.
+    foreign_edges_dropped: dict[str, int] = field(default_factory=dict)
+    #: Parameter nodes left with no edge at all once the foreign URLs went.
+    orphaned_parameters_dropped: int = 0
 
 
 def build_model(
@@ -164,6 +172,10 @@ def build_model(
     _merge_wildcard_coverage(
         result, max_edges=max_edges, cap=max_wildcard_edges, max_evidence=max_evidence
     )
+    # Partition before scope annotation and scoring: the model a consumer sees
+    # must not contain URLs it may not touch, and every annotation below is
+    # cheaper and truer once the foreign hosts are gone.
+    _partition_foreign_urls(result, target)
     _annotate_scope(result, scope)
     _annotate_network_relevance(result)
     _annotate_scores(result, scored=scored, max_audit=max_score_audit, top=top_scored)
@@ -1602,12 +1614,103 @@ def _annotate_scores(
     )
 
 
+def _host_in_scope(host: str, apex: str) -> bool:
+    """``host == apex`` or a subdomain of it — the acceptance check's own rule.
+
+    Deliberately not registrable-domain reduction (that would merge deliberately
+    split subdomain engagements) and no ``www`` collapsing (``www.qbsco.net`` is
+    in scope because it is a subdomain, not because the spelling is special).
+    """
+    host = str(host or "").strip().lower().rstrip(".")
+    apex = str(apex or "").strip().lower().rstrip(".")
+    if not host or not apex:
+        return False
+    return host == apex or host.endswith("." + apex)
+
+
+def _partition_foreign_urls(result: MergeResult, target: str) -> None:
+    """Drop URL nodes whose host is outside *target*'s scope.
+
+    A graph built for one engagement mixed in the hosts its pages merely
+    *referenced* — 258 of them on the measured ``qbsco.net`` run (Discourse and
+    HackerOne links), which is exactly what acceptance check 1a counts.  A
+    verdict on such a URL can never be ``in_scope``, so keeping it only invites
+    a consumer to aim at a third party; the artifact this pipeline publishes is
+    the scoped one, and the drop is counted per host rather than performed
+    quietly.
+
+    Only URL nodes are dropped.  The foreign networks/services/domains stay and
+    are visible in the report: a discovered network is A6/R12 territory, and
+    deleting a fact this model is the only record of would be worse than
+    labelling it.  Edges that named a dropped URL go with it (no dangling
+    edges), and a parameter node that existed only as those edges' far end goes
+    too — a parameter with no URL is evidence with no subject.
+    """
+    model = result.model
+    apex = norm.domain_identity(target)
+    dropped_ids: set[str] = set()
+    dropped_by_host: dict[str, int] = {}
+
+    for node_id, node in list(model.nodes.items()):
+        if node.kind != vocab.URL:
+            continue
+        host = _host_of(str(node.props.get("url") or node.identity))
+        if host and not _host_in_scope(host, apex):
+            dropped_by_host[host] = dropped_by_host.get(host, 0) + 1
+            dropped_ids.add(node_id)
+            del model.nodes[node_id]
+
+    result.foreign_urls_dropped = dict(sorted(dropped_by_host.items()))
+    if not dropped_ids:
+        return
+
+    dropped_edges_by_type: dict[str, int] = {}
+    orphan_candidates: set[str] = set()
+    for key, edge in list(model.edges.items()):
+        if edge.source_id in dropped_ids or edge.target_id in dropped_ids:
+            dropped_edges_by_type[edge.type] = (
+                dropped_edges_by_type.get(edge.type, 0) + 1
+            )
+            if edge.target_id not in dropped_ids:
+                orphan_candidates.add(edge.target_id)
+            del model.edges[key]
+    result.foreign_edges_dropped = dict(sorted(dropped_edges_by_type.items()))
+
+    still_referenced: set[str] = set()
+    for edge in model.edges.values():
+        still_referenced.add(edge.source_id)
+        still_referenced.add(edge.target_id)
+    orphans = 0
+    for node_id in orphan_candidates:
+        node = model.nodes.get(node_id)
+        if (
+            node is not None
+            and node.kind == vocab.PARAMETER
+            and node_id not in still_referenced
+        ):
+            del model.nodes[node_id]
+            orphans += 1
+    result.orphaned_parameters_dropped = orphans
+    model.endpoint_only = [i for i in model.endpoint_only if i not in dropped_ids]
+
+
 def _annotate_scope(result: MergeResult, scope) -> None:
     """Attach the platform's scope verdict to every node that poses the question.
 
-    Domains, addresses and networks are the kinds a scope decision applies to;
-    URLs, services, parameters, ASNs and organisations are objects, not places,
-    and are left unannotated rather than being given a meaningless verdict.
+    Domains, addresses and networks are the kinds the question is *asked* of.
+    URLs and services are the kinds it is *consumed* of: a consumer that may aim
+    at a URL cannot resolve "where" through the domain node, because the URL's
+    host often has no domain node at all (a link a page carried to somebody
+    else's site is a URL node and nothing else).  Leaving them blank meant a
+    graph full of live URLs in which not one could be refused or accepted on the
+    platform's word — the verdict existed, per host, and never reached the place
+    it was needed.  Both kinds inherit their host's verdict here, one engine call
+    per distinct host rather than one per node.
+
+    Parameters, ASNs and organisations stay unannotated: a parameter is not a
+    place, and a parameter name observed on an out-of-scope URL is still evidence
+    about the target (the graph records what was seen; refusing to aim is the
+    consumer's decision, made from the URL's own verdict).
 
     Discovered networks are registered with the engine first, which is what makes
     their answers ``needs_review`` instead of ``out_of_scope``: the model then
@@ -1633,6 +1736,29 @@ def _annotate_scope(result: MergeResult, scope) -> None:
             continue
         node.props["scope_state"] = decision.state
         node.props["scope_reason"] = decision.reason
+
+    # Second pass: the place-shaped nodes that inherit a verdict from their host.
+    # Cached per host — a 3000-URL graph is mostly repeats of a few dozen hosts.
+    host_verdicts: dict[str, object] = {}
+    for node in result.model.nodes.values():
+        if node.kind == vocab.URL:
+            host = _host_of(str(node.props.get("url") or node.identity))
+            check = scope.check_host
+        elif node.kind == vocab.SERVICE:
+            host = str(node.props.get("host") or "").strip().lower()
+            if not host:
+                continue
+            check = scope.check_address if _is_address(host) else scope.check_host
+        else:
+            continue
+        if not host:
+            continue
+        cached = host_verdicts.get(host)
+        if cached is None:
+            cached = check(host)
+            host_verdicts[host] = cached
+        node.props["scope_state"] = cached.state
+        node.props["scope_reason"] = cached.reason
     result.scope_applied = True
 
 
@@ -1647,6 +1773,15 @@ def _as_list(value: object) -> list[object]:
     if isinstance(value, (list, tuple, set)):
         return [item for item in value if item not in (None, "")]
     return [value]
+
+
+def _is_address(value: str) -> bool:
+    """True when *value* is an IP literal rather than a name."""
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _host_of(url: str) -> str:

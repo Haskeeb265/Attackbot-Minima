@@ -1,0 +1,37 @@
+# Example operator-declared seed for vuln_engine --seed-file.
+# Replace with real surfaces from a scope you are authorized to test.
+#
+# Each surface is a (url, parameter, where, capability) tuple. `capability`
+# must be one of the kernel's closed vocabulary:
+#   public_param, http_response_reflects_input, can_influence_remote_fetch,
+#   delayed_response, server_stores_input, access_differs_by_session,
+#   cross_account_readable, script_execution
+# Technique names ("ssti", "xxe") are NOT capabilities: declaring one armed
+# every technique zero times.
+#
+# Using YAML requires PyYAML. The identical, dependency-free twin is
+# example_manual_surfaces.json — prefer it if you have not installed PyYAML.
+#
+# where=url surfaces must spell their placeholder in the path: /users/{id} or
+# /users/:id. where=body/path/header surfaces need a parameter name.
+surfaces:
+  - url: "https://target.example/render"
+    parameter: "template"
+    where: "body"
+    capability: "public_param"
+    label: "manual:ssti-shape"
+  - url: "https://target.example/api/import"
+    parameter: "xml"
+    where: "body"
+    capability: "can_influence_remote_fetch"
+    label: "manual:xxe-shape"
+  - url: "https://target.example/api/users/{id}"
+    parameter: "id"
+    where: "url"
+    capability: "public_param"
+    label: "manual:path-parameter"
+  - url: "https://target.example/search"
+    parameter: "q"
+    where: "query"
+    capability: "http_response_reflects_input"
+    label: "manual:reflected-input"

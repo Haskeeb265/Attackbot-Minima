@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import re
-from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from ..kernel.technique import Surface
 
@@ -22,6 +22,30 @@ from ..kernel.technique import Surface
 #: that spelled it differently per technique would drift from the one spelling
 #: servers actually dispatch on.
 JSON_CONTENT_TYPE = "application/json"
+#: The content type a form-body probe carries — the other half of "the value
+#: travels in the body". An endpoint that expects a form will not read a JSON
+#: body, and vice versa, so the two are separate probes, not one guess.
+FORM_CONTENT_TYPE = "application/x-www-form-urlencoded"
+
+
+class AimError(ValueError):
+    """A surface a probe cannot aim at — refused loudly, never quietly mishandled.
+
+    A subclass of ``ValueError`` on purpose: the builder's historical contract
+    was ``ValueError``, so every existing caller and test keeps working while
+    the driver can catch *this* refusal specifically — a builder refusing an
+    unusable declaration, never a bug being swallowed.
+    """
+
+
+#: The positions whose probe is unbuildable without a declared parameter name.
+#: ``query``/``url`` are excluded: a param-less query surface is a legitimate
+#: endpoint-only asset (the service/cloud kinds), and a ``url`` surface is
+#: refused on its missing placeholder instead.
+PARAM_REQUIRED_WHERE: frozenset[str] = frozenset({"body", "path", "header"})
+
+#: The placeholder spellings ``with_url_parameter`` accepts in a path.
+URL_PLACEHOLDER_HINT = "a '{param}' or ':param' placeholder in the URL"
 
 
 # --------------------------------------------------------------------------- #
@@ -107,6 +131,23 @@ def header_request(
     return surface.url, {param: value}, ""
 
 
+def url_placeholder(url: str, param: str) -> re.Pattern[str]:
+    """The placeholder pattern a ``where="url"`` probe aims at.
+
+    One spelling, used by both the builder and the seed gate: a declaration the
+    gate accepts must be one the builder can aim at, or the gate is lying.
+    """
+    name = re.escape(param)
+    return re.compile(rf"\{{{name}\}}|:{name}(?![a-zA-Z0-9_])")
+
+
+def has_url_placeholder(url: str, param: str) -> bool:
+    """True when *url*'s path spells a placeholder for *param*."""
+    return bool(param) and bool(
+        url_placeholder(url, param).search(urlsplit(url).path)
+    )
+
+
 def with_url_parameter(url: str, param: str, value: str) -> str:
     """*url* with its ``{param}`` / ``:param`` placeholder set to *value*.
 
@@ -119,15 +160,72 @@ def with_url_parameter(url: str, param: str, value: str) -> str:
     refusal discipline the seed gate applies at assembly.
     """
     parts = urlsplit(url)
-    name = re.escape(param)
-    placeholder = re.compile(rf"\{{{name}\}}|:{name}(?![a-zA-Z0-9_])")
+    placeholder = url_placeholder(url, param)
     if not placeholder.search(parts.path):
-        raise ValueError(
+        raise AimError(
             f"where=url surface has no {{{param}}}/:{param} placeholder to aim "
             f"at: {url!r} — spell the parameter's position in the path"
         )
     path = placeholder.sub(quote(value, safe=""), parts.path)
     return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
+def with_path_segment(url: str, param: str, value: str) -> str:
+    """*url* with *value* physically in the path.
+
+    The ``where="path"`` builder: the payload travels in the path, either
+    substituted into a declared ``{param}`` / ``:param`` placeholder (the shape
+    an app's routes spell) or, when the declaration carries no placeholder,
+    appended as an extra final segment. Appending is deterministic and keeps the
+    payload in the path — the one thing a path probe must guarantee; inventing
+    which segment was "the parameter's" would be a guess dressed as navigation.
+    """
+    parts = urlsplit(url)
+    name = re.escape(param)
+    placeholder = re.compile(rf"\{{{name}\}}|:{name}(?![a-zA-Z0-9_])")
+    encoded = quote(value, safe="")
+    if placeholder.search(parts.path):
+        path = placeholder.sub(encoded, parts.path)
+    else:
+        base = parts.path if parts.path.endswith("/") else f"{parts.path}/"
+        path = f"{base or '/'}{encoded}"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
+def form_body_request(
+    surface: Surface, param: str, value: str, *, extra: dict[str, str] | None = None
+) -> tuple[str, dict[str, str], str]:
+    """``(url, headers, content)`` to carry ``{param: value}`` as a form body.
+
+    The form-encoded twin of :func:`json_body_request`, and the same return
+    shape: a body surface's parameter may travel in either encoding, and a
+    probe that only knew one of them measures the endpoint's 415, not its
+    processing. Companions ride along exactly as they do for the JSON shape;
+    ``extra`` adds per-probe fields (a submit button's value) without spending a
+    ``Surface`` field on them.
+    """
+    payload: dict[str, str] = {param: value}
+    for name, fixed in (surface.companions or {}).items():
+        if name != param:
+            payload[name] = fixed
+    for name, fixed in (extra or {}).items():
+        if name != param:
+            payload[name] = fixed
+    return surface.url, {"Content-Type": FORM_CONTENT_TYPE}, urlencode(payload)
+
+
+def raw_body_request(
+    surface: Surface, body: str, content_type: str
+) -> tuple[str, dict[str, str], str]:
+    """``(url, headers, content)`` carrying *body* verbatim under *content_type*.
+
+    The shape-preserving escape hatch for a technique whose body is not JSON or
+    a form: an XML document (XXE) is neither, and wrapping it in either encoding
+    asks the server to parse a document the technique never meant to send. Same
+    detail shape as :func:`json_body_request` by construction — the transport,
+    the gate's whitelist and the world log see the same fields.
+    """
+    return surface.url, {"Content-Type": content_type}, body
 
 
 def json_body_request(
@@ -156,6 +254,7 @@ def json_body_request(
 
 
 __all__ = [
+    "AimError",
     "DOM_MARKER_PREFIX",
     "DOM_Q_ATTR",
     "DOM_Q_HTML",
@@ -163,11 +262,19 @@ __all__ = [
     "DOM_Q_SCRIPT",
     "DOM_Q_TEXT",
     "DOM_Q_URLATTR",
+    "FORM_CONTENT_TYPE",
     "JSON_CONTENT_TYPE",
+    "PARAM_REQUIRED_WHERE",
+    "URL_PLACEHOLDER_HINT",
     "dom_marker",
+    "form_body_request",
+    "has_url_placeholder",
     "header_request",
     "json_body_request",
+    "raw_body_request",
     "surface_id_prefix",
+    "url_placeholder",
     "with_parameter",
+    "with_path_segment",
     "with_url_parameter",
 ]

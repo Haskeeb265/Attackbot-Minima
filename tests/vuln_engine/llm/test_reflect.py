@@ -182,7 +182,7 @@ def test_the_reflect_loop_reasks_and_settles(build_gate, build_engine) -> None:
     engine.advisory = advisory
     log = gate.log
     report = engine.run()
-    assert report.counts["findings"] == 2  # the ordinary result is untouched
+    assert report.counts["findings"] == 4  # xss, ssti, ssrf, xxe with the full registry
     rechecks = [row for row in log.rows if row.get("stage") == "reflect.recheck"]
     assert 1 <= len(rechecks) <= REFLECT_ROUNDS
     assert all(row.get("probe") for row in rechecks)
@@ -195,7 +195,7 @@ def test_a_degraded_advisory_never_produces_recheck_rows(build_gate, build_engin
     engine = build_engine(gate=gate)
     engine.advisory = advisory
     report = engine.run()
-    assert report.counts["findings"] == 2
+    assert report.counts["findings"] == 4  # xss, ssti, ssrf, xxe with the full registry
     assert report.counts.get("probes_reflected", 0) == 0
 
 

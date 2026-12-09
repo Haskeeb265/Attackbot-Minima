@@ -26,13 +26,17 @@ import re
 
 from ..settings import DEFAULT_SOURCE_TIMEOUT, WAYBACK_LIMIT
 from .errors import SourceUnavailable
-from .httpjson import get
+from .httpjson import get, RateLimiter
 
 log = logging.getLogger("url.passive.wayback")
 
 NAME = "wayback"
 
 CDX_URL = "https://web.archive.org/cdx/search/cdx"
+
+# Shared across the whole pipeline process so parallel target runs don't
+# collectively exceed the ~0.5-1 req/sec ceiling that triggers 503s.
+_WAYBACK_LIMITER = RateLimiter(rate_per_sec=0.4)
 
 #: Fallback for a body that is not the JSON array we expect: pull URLs straight
 #: out of the raw text.  Also used when the body was truncated mid-array.
@@ -122,6 +126,7 @@ def fetch(
             "limit": str(limit),
         },
         timeout=timeout,
+        rate_limiter=_WAYBACK_LIMITER,
     )
     if result.failed:
         raise SourceUnavailable(f"Wayback CDX unavailable for {apex}: {result.error}")

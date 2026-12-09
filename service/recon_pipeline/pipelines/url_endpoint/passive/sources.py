@@ -36,7 +36,7 @@ from service.recon_pipeline.platform.common.docker_tool import (
     run_container,
 )
 from ..settings import DEFAULT_SOURCE_TIMEOUT, IMAGE, OUTPUT_DIR
-from . import commoncrawl, urlscan, wayback
+from . import commoncrawl, gau_native, urlscan, wayback
 
 log = logging.getLogger("url.passive.sources")
 
@@ -70,39 +70,7 @@ class HttpSource:
     requires_env: tuple[str, ...] = ()
 
 
-def _gau_args(domain: str) -> list[str]:
-    """gau's arguments.
-
-    ``--providers`` is set explicitly rather than left to the image's defaults so
-    the set of upstream datasets this stage consumes is declared in code, and
-    ``--subs`` is what makes the harvest cover the subdomains the names stage
-    found rather than only the apex.
-    """
-    # The binary is named explicitly because this stage's image (unlike the
-    # upstream per-tool images the names stage pulls) declares no ENTRYPOINT —
-    # ``docker run url_endpoint_image gau ...`` overrides its shell CMD with this
-    # argv.  Same convention as the port stage's own image.
-    return [
-        "gau",
-        "--subs",
-        "--providers",
-        "wayback,commoncrawl,otx,urlscan",
-        "--threads",
-        "5",
-        "--timeout",
-        "30",
-        domain,
-    ]
-
-
-DOCKER_SOURCES: dict[str, DockerSource] = {
-    "gau": DockerSource(
-        name="gau",
-        image=IMAGE,
-        args=_gau_args,
-        description="Wayback + Common Crawl + OTX + urlscan in one pass (OTX is unique here).",
-    ),
-}
+DOCKER_SOURCES: dict[str, DockerSource] = {}
 
 HTTP_SOURCES: dict[str, HttpSource] = {
     "wayback": HttpSource(
@@ -120,6 +88,11 @@ HTTP_SOURCES: dict[str, HttpSource] = {
         fetch=urlscan.fetch,
         description="urlscan.io search: pages and subresources already scanned.",
         requires_env=(),
+    ),
+    "gau": HttpSource(
+        name="gau",
+        fetch=gau_native.fetch,
+        description="Wayback + Common Crawl + OTX + urlscan in one pass (native binary, no Docker).",
     ),
 }
 

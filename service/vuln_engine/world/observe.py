@@ -113,6 +113,16 @@ class Reflection:
     #: no neighbourhood is not reviewable by a human.
     prefix: str = ""
     suffix: str = ""
+    #: The same neighbourhood to the right of *every* occurrence, in document
+    #: order. A technique that needs to know what follows each occurrence (SSTI's
+    #: mark adjacency) cannot answer that from the first one alone: a page may
+    #: contain our value for its own reasons before the occurrence that matters.
+    suffixes: tuple[str, ...] = ()
+    #: The context of *every* occurrence, index-aligned with ``suffixes``.
+    #: ``contexts`` stays the deduplicated set (its documented meaning); this is
+    #: the per-occurrence truth a technique needs to pair a match with its
+    #: placement.
+    offset_contexts: tuple[str, ...] = ()
 
     @property
     def executable_context(self) -> bool:
@@ -135,6 +145,9 @@ class Reflection:
             payload["prefix"] = self.prefix
         if self.suffix:
             payload["suffix"] = self.suffix
+        if len(self.suffixes) > 1:
+            payload["suffixes"] = list(self.suffixes)
+            payload["offset_contexts"] = list(self.offset_contexts)
         return payload
 
 
@@ -330,8 +343,10 @@ def find_reflection(
         transformed = bool(mark) and mark in html
         return Reflection(transformed=transformed)
     contexts: list[str] = []
+    offset_contexts: list[str] = []
     for offset in offsets:
         context = forced_context or classify_context(html, offset)
+        offset_contexts.append(context)
         if context not in contexts:
             contexts.append(context)
     first = offsets[0]
@@ -343,6 +358,11 @@ def find_reflection(
         offsets=offsets,
         prefix=html[max(0, first - _NEIGHBOURHOOD) : first],
         suffix=html[first + len(canary) : first + len(canary) + _NEIGHBOURHOOD],
+        suffixes=tuple(
+            html[offset + len(canary) : offset + len(canary) + _NEIGHBOURHOOD]
+            for offset in offsets
+        ),
+        offset_contexts=tuple(offset_contexts),
     )
 
 

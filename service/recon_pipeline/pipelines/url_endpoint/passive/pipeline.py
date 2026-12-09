@@ -55,6 +55,7 @@ from ..settings import (
     PASSIVE_OUTPUT_DIR,
 )
 from . import sources as registry
+from .source_manifest import PassiveStageFailure, SourceManifest
 
 log = logging.getLogger("url.passive.pipeline")
 
@@ -214,6 +215,25 @@ def run_passive_stage(
         results = registry.run_all(apex, only=names, skip=(), output_dir=output_dir, timeout=timeout)
     else:
         results = [runner(name, apex, output_dir, timeout) for name in names]
+
+    # Build the per-source manifest so a run with zero URLs is never silent:
+    # every source's status (ok / failed / skipped) is recorded with its URL
+    # count and error, if any.  This is what would have surfaced the original
+    # gap (all four sources failing) in minutes instead of requiring a manual
+    # investigation.
+    manifest = SourceManifest(target=apex)
+    for result in results:
+        status = "skipped" if result.skipped is not None else ("ok" if result.ok else "failed")
+        manifest.add(
+            source=result.name,
+            status=status,
+            url_count=int(result.urls),
+            error=result.error,
+        )
+    manifest.write(output_dir / "source_manifest.json")
+
+    if manifest.all_failed():
+        raise PassiveStageFailure(manifest.summary())
 
     ran = [result for result in results if result.ok]
     if not ran:

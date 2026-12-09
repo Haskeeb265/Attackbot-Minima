@@ -38,7 +38,14 @@ from ...kernel.technique import (
     ProbeSpec,
     Surface,
 )
-from ..common import header_request, with_parameter, with_url_parameter
+from ..common import (
+    form_body_request,
+    header_request,
+    json_body_request,
+    with_parameter,
+    with_path_segment,
+    with_url_parameter,
+)
 
 NAME = "xss_reflected"
 
@@ -112,14 +119,36 @@ def payload_for(hypothesis: Hypothesis, context: str) -> str:
     return f"{_payload_prefix(hypothesis, context)}{script_body(hypothesis, context)}"
 
 
-def canary_spec(hypothesis: Hypothesis) -> ProbeSpec:
-    """The one quiet request that establishes (or refutes) the hypothesis."""
+def canary_specs(hypothesis: Hypothesis) -> list[ProbeSpec]:
+    """The quiet request(s) that establish (or refute) the hypothesis.
+
+    One for a query/path/header/url surface; two for a body surface, where the
+    value may travel form-encoded or as JSON and the declaration says neither.
+    Two specs, two ids, two gate charges — the cost is reported, not hidden.
+    """
     surface = hypothesis.surface
+    aims = _aims(surface, CANARY)
+    if len(aims) == 1:
+        detail, _suffix = aims[0]
+        return [_spec(hypothesis, detail, f"{NAME}:canary")]
+    return [
+        _spec(hypothesis, detail, f"{NAME}:canary:{suffix}")
+        for detail, suffix in aims
+    ]
+
+
+def canary_spec(hypothesis: Hypothesis) -> ProbeSpec:
+    """The first canary spec — the one-request callers' entry point."""
+    return canary_specs(hypothesis)[0]
+
+
+def _spec(hypothesis: Hypothesis, detail: dict, probe_id: str) -> ProbeSpec:
+    """One canary spec around an already-built request detail."""
     return ProbeSpec(
-        id=f"{NAME}:canary",
+        id=probe_id,
         kind=KIND_HTTP,
-        host=surface.host,
-        detail=_aim(surface, CANARY),
+        host=hypothesis.surface.host,
+        detail=detail,
         oracle=ORACLE_REFLECTION,
         canary=CANARY,
         mark=MARK,
@@ -134,40 +163,80 @@ def canary_spec(hypothesis: Hypothesis) -> ProbeSpec:
     )
 
 
-def _aim(surface: Surface, value: str) -> dict:
-    """The canary's request detail, shaped by where the parameter lives.
+def _aims(surface: Surface, value: str) -> list[tuple[dict, str]]:
+    """``(request detail, id suffix)`` for each way to aim *value* at *surface*.
 
-    Item 3.2: ``header`` rides a request header named after the parameter,
-    ``url`` is substituted into the path's ``{param}`` / ``:param`` template
-    placeholder (loud ``ValueError`` when the URL spells none — a declaration
-    the probe cannot aim at is a refused probe, not a quiet miss). Every other
-    position keeps the classic query-parameter shape.
+    The payload must be *physically* in the declared position: a body surface's
+    canary in the query string measures the query parser, and a path surface's
+    canary in the query measures nothing the route ever reads.
     """
     if surface.where == "header":
-        url, headers, content = header_request(surface, surface.param, value)
-        _ = content  # always empty: a header probe carries no body
-        return {"url": url, "method": "GET", "headers": headers}
+        url, headers, _content = header_request(surface, surface.param, value)
+        return [
+            ({"url": url, "method": "GET", "headers": headers}, "")
+        ]
     if surface.where == "url":
-        return {
-            "url": with_url_parameter(surface.url, surface.param, value),
-            "method": "GET",
+        return [
+            (
+                {
+                    "url": with_url_parameter(surface.url, surface.param, value),
+                    "method": "GET",
+                },
+                "",
+            )
+        ]
+    if surface.where == "body":
+        url, headers, content = form_body_request(surface, surface.param, value)
+        form = {
+            "url": url,
+            "method": "POST",
+            "headers": headers,
+            "content": content,
         }
-    return {
-        "url": with_parameter(surface.url, surface.param, value),
-        "method": "GET",
-    }
+        json_url, json_headers, json_content = json_body_request(
+            surface, surface.param, value
+        )
+        as_json = {
+            "url": json_url,
+            "method": "POST",
+            "headers": json_headers,
+            "content": json_content,
+        }
+        return [(form, "form"), (as_json, "json")]
+    if surface.where == "path":
+        return [
+            (
+                {
+                    "url": with_path_segment(surface.url, surface.param, value),
+                    "method": "GET",
+                },
+                "",
+            )
+        ]
+    return [
+        ({"url": with_parameter(surface.url, surface.param, value), "method": "GET"}, "")
+    ]
+
+
+def _aim(surface: Surface, value: str) -> dict:
+    """The first aiming of *value* — kept for callers that assume one request."""
+    return _aims(surface, value)[0][0]
 
 
 def execution_spec(hypothesis: Hypothesis, context: str) -> ProbeSpec:
     """The browser probe for one executable context — emitted, then gated."""
     surface = hypothesis.surface
     payload = payload_for(hypothesis, context)
+    if surface.where == "path":
+        navigate = with_path_segment(surface.url, surface.param, payload)
+    else:
+        navigate = with_parameter(surface.url, surface.param, payload)
     return ProbeSpec(
         id=f"{NAME}:exec:{context}",
         kind=KIND_BROWSER,
         host=surface.host,
         detail={
-            "url": with_parameter(surface.url, surface.param, payload),
+            "url": navigate,
             "markers": {marker_name(context): marker_expression(context)},
         },
         oracle=ORACLE_SCRIPT_EXECUTION,
@@ -190,7 +259,7 @@ def execution_spec(hypothesis: Hypothesis, context: str) -> ProbeSpec:
 def probes(hypothesis: Hypothesis) -> list[ProbeSpec]:
     """Every probe for *hypothesis*: the canary, then one confirmation probe per
     executable context."""
-    specs = [canary_spec(hypothesis)]
+    specs = list(canary_specs(hypothesis))
     # Item 3.2: the execution probes aim by *navigating a URL*, which is a
     # query-shaped injection — the browser cannot yet carry a header or rewrite
     # a path template. On a header/url surface the canary still runs (a
@@ -217,6 +286,7 @@ __all__ = [
     "MARK",
     "NAME",
     "canary_spec",
+    "canary_specs",
     "execution_spec",
     "execution_spec_for",
     "marker_expression",

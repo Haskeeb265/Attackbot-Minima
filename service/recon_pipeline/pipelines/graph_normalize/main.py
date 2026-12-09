@@ -68,6 +68,10 @@ class GraphNormalizeReport:
     #: The run's progression accounting, per stage (see :mod:`~.measurement`):
     #: how many candidates each stage saw, how many it refused and by which rule.
     measurement: dict[str, object] = field(default_factory=dict)
+    #: Target partitioning: the foreign URL nodes the scoped model refused, by
+    #: host, and the edges that went with them.  Data, not prose — a run that
+    #: dropped nothing and a run that was never partitioned look different.
+    partition: dict[str, object] = field(default_factory=dict)
     #: One row per refused candidate.  Deliberately *not* in :meth:`to_dict`:
     #: it has its own artifact (``escalation_refusals.jsonl``) and inlining
     #: thousands of rows into ``report.json`` would write the same data twice in
@@ -97,6 +101,7 @@ class GraphNormalizeReport:
             "conflicts": self.conflicts,
             "scoring": self.scoring,
             "escalation": self.escalation,
+            "partition": self.partition,
             "networks_by_relevance": self.networks_by_relevance,
             "measurement": self.measurement,
             "notes": self.notes,
@@ -179,6 +184,13 @@ def build_report(
     report.scoring = (
         stats.to_dict() if stats is not None else {"skipped": "the scoring pass did not run"}
     )
+    report.partition = {
+        "target": target,
+        "url_nodes_dropped_foreign": sum(result.foreign_urls_dropped.values()),
+        "foreign_by_host": dict(result.foreign_urls_dropped),
+        "edges_dropped_by_type": dict(result.foreign_edges_dropped),
+        "orphaned_parameters_dropped": result.orphaned_parameters_dropped,
+    }
     report.escalation = result.escalation
     report.networks_by_relevance = result.networks_by_relevance
     report.escalation_refusal_rows = result.escalation_refusals
@@ -186,7 +198,18 @@ def build_report(
     # report and ``measurement.json`` are the same numbers by construction.
     report.measurement = measurement.measure(result)
 
-    scoped_kinds = (vocab.DOMAIN, vocab.IP, vocab.NETWORK)
+    #: Kinds that carry a ``props.scope_state`` once a scope engine has annotated
+    #: the model.  URLs and services are annotated with their host's verdict
+    #: (``merge._annotate_scope``), which is the per-URL answer a consumer needs.
+    scoped_kinds = (vocab.DOMAIN, vocab.IP, vocab.NETWORK, vocab.URL, vocab.SERVICE)
+    #: How the URL verdicts came out.  Read from the finished model so the number
+    #: an operator anchors on is the number the nodes actually carry.
+    url_scope: dict[str, int] = {}
+    for node in model.nodes.values():
+        if node.kind != vocab.URL:
+            continue
+        state = str(node.props.get("scope_state", "")) or "unannotated"
+        url_scope[state] = url_scope.get(state, 0) + 1
     report.counts = {
         "nodes": len(model.nodes),
         "edges": len(model.edges),
@@ -210,6 +233,15 @@ def build_report(
             if result.scope_applied
             else 0
         ),
+        # The URL-shaped question, spelled out: how many URLs a consumer may aim
+        # at, how many need a human's word, and how many were never asked about.
+        "urls_in_scope": url_scope.get("in_scope", 0),
+        "urls_needs_review": url_scope.get("needs_review", 0),
+        "urls_out_of_scope": url_scope.get("out_of_scope", 0),
+        "urls_unannotated": url_scope.get("unannotated", 0),
+        "url_nodes_dropped_foreign": sum(result.foreign_urls_dropped.values()),
+        "foreign_edges_dropped": sum(result.foreign_edges_dropped.values()),
+        "orphaned_parameters_dropped": result.orphaned_parameters_dropped,
         # Read from the stats object, not back out of the report dict, so the
         # counts cannot disagree with the distribution below them.
         "nodes_scored": stats.scored if stats is not None else 0,

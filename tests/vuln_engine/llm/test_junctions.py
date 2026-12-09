@@ -534,5 +534,5 @@ def test_the_engine_runs_unchanged_with_an_unavailable_advisory_wired(
     engine = build_engine(gate=gate)
     engine.advisory = advisory
     report = engine.run()
-    assert report.counts["findings"] == 2  # the ordinary Phase 1 result
+    assert report.counts["findings"] == 4  # xss, ssti, ssrf, xxe with the full registry
     assert report.advisory["available"] is False

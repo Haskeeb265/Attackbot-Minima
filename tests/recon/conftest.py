@@ -17,8 +17,11 @@ No test in this directory touches Docker, DNS or the network.
 
 from __future__ import annotations
 
+import os
+import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import pytest
 
@@ -191,6 +194,14 @@ def fake_transport():
         return FakeTransport(**kwargs)
 
     return build
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cc_cache(monkeypatch: pytest.MonkeyPatch):
+    """Isolate the Common Crawl collinfo cache per test so disk-cache writes
+    from one test don't leak into another."""
+    tmp = Path(tempfile.mkdtemp(prefix="attackbot-cc-cache-"))
+    monkeypatch.setenv("ATTACKBOT_CC_CACHE_PATH", str(tmp / "cc_collinfo.json"))
 
 
 @pytest.fixture

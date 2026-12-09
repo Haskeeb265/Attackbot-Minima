@@ -81,7 +81,7 @@ def test_a_run_replays_from_its_log_with_networking_disabled(tmp_path, build_gat
     gate = build_gate(log=WorldLog(path))
     engine = build_engine(gate=gate)
     report = engine.run()
-    assert len(report.findings) == 2  # the run itself worked
+    assert len(report.findings) == 4  # xss, ssti, ssrf, xxe with the full registry
 
     def no_sockets(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("replay must not touch the network")
@@ -99,9 +99,9 @@ def test_a_run_replays_from_its_log_with_networking_disabled(tmp_path, build_gat
         socket.create_connection = original_connect  # type: ignore[assignment]
 
     assert result.clean, result.mismatches
-    assert result.candidates_logged == 2
-    assert result.candidates_recomputed == 2
-    assert len(result.findings) == 2
+    assert result.candidates_logged == 4
+    assert result.candidates_recomputed == 4
+    assert len(result.findings) == 4
 
 
 def test_the_replay_finds_the_report_lines_and_gate_audit(tmp_path, build_gate, build_engine, fixture_seed) -> None:

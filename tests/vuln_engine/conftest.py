@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -101,6 +102,29 @@ class FakeHttpEffect:
         return Http1Capabilities()
 
 
+#: The fixture page's template shape: ``{{a*b}}`` is evaluated the way a
+#: vulnerable Jinja/Twig page evaluates it. Deliberately generic arithmetic —
+#: the fake knows the *vulnerability*, never a technique's constants — so an
+#: echoing page and an evaluating page are different behaviours, which is the
+#: distinction the SSTI oracle rests on.
+_TEMPLATE_ARITHMETIC = re.compile(r"\{\{\s*([0-9* ]+?)\s*\}\}")
+
+
+def _render_templates(text: str) -> str:
+    """Evaluate ``{{a*b*c}}`` products of integers, as the vulnerable page does."""
+
+    def evaluate(match: re.Match[str]) -> str:
+        factors = [part.strip() for part in match.group(1).split("*")]
+        if not factors or not all(part.isdigit() for part in factors):
+            return match.group(0)  # not arithmetic: the page echoes it
+        product = 1
+        for factor in factors:
+            product *= int(factor)
+        return str(product)
+
+    return _TEMPLATE_ARITHMETIC.sub(evaluate, text)
+
+
 def fixture_exchange(
     url: str, *, collaborator_host: str = "collab.test", content: bytes | None = None
 ) -> RawHttpExchange:
@@ -113,7 +137,9 @@ def fixture_exchange(
     parts = urlsplit(url)
     params = {key: values[0] for key, values in parse_qs(parts.query, keep_blank_values=True).items()}
     if parts.path.endswith("/search"):
-        body = SEARCH_PAGE.replace("{q}", params.get("q", "")).encode("utf-8")
+        body = _render_templates(SEARCH_PAGE.replace("{q}", params.get("q", ""))).encode(
+            "utf-8"
+        )
         return RawHttpExchange(
             url=url, status=200, body=body, headers={"content-type": "text/html"}
         )
@@ -121,9 +147,13 @@ def fixture_exchange(
     if not target and content:
         # A body-shaped probe carries the collaborator URL as some parameter's
         # value; find the first URL-looking value the way a real endpoint that
-        # fetches a caller-supplied field would.
+        # fetches a caller-supplied field would. JSON and form bodies are read
+        # structurally; any other body (an XXE XML document, whose URL sits in
+        # an entity declaration) is scanned for the first URL — the same fetch
+        # an endpoint would perform after parsing it.
+        text_body = content.decode("utf-8", "replace") if isinstance(content, bytes) else str(content)
         try:
-            payload = json.loads(content)
+            payload = json.loads(text_body)
         except ValueError:
             payload = None
         if isinstance(payload, dict):
@@ -132,6 +162,10 @@ def fixture_exchange(
                 if text.startswith("http://") or text.startswith("https://"):
                     target = text
                     break
+        else:
+            match = re.search(r"https?://[^\s\"'<>]+", text_body)
+            if match:
+                target = match.group(0)
     if target.startswith(f"http://{collaborator_host}/oob/"):
         probe = unquote(target.split("/oob/", 1)[1])
         return RawHttpExchange(

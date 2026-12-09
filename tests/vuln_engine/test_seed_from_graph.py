@@ -514,3 +514,180 @@ def test_a_url_location_becomes_a_url_surface_and_keeps_the_remote_fetch_claim(t
     # The value the server itself fetches: the stronger claim rides along.
     assert CAP_INFLUENCE_REMOTE_FETCH in surface.capabilities
     assert derived.report["remote_fetch_claims"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# A2: the parameter-quality gate — asset kinds are evidence, not inputs
+# --------------------------------------------------------------------------- #
+
+
+def _kinded_backend(tmp_path: Path, edges: list[dict]) -> JsonFileBackend:
+    urls = sorted({edge["from"] for edge in edges})
+    nodes = [
+        {
+            "id": url,
+            "kind": "url",
+            "identity": url.removeprefix("url:"),
+            "score": 80,
+            "band": "high",
+            "trust": "observed",
+            "props": {},
+        }
+        for url in urls
+    ]
+    names = sorted({edge["to"].removeprefix("parameter:") for edge in edges})
+    nodes += [
+        {"id": f"parameter:{name}", "kind": "parameter", "identity": name, "score": 40}
+        for name in names
+    ]
+    path = tmp_path / "graph_state.json"
+    path.write_text(
+        json.dumps({"target": "acme.test", "nodes": nodes, "edges": edges}), encoding="utf-8"
+    )
+    return JsonFileBackend(path)
+
+
+def _edge(url: str, name: str, *, kind: str = "page", location: str = "query") -> dict:
+    return {
+        "type": "observed_parameter",
+        "from": f"url:{url}",
+        "to": f"parameter:{name}",
+        "props": {"location": location, "kind": kind},
+    }
+
+
+def test_asset_kind_edges_are_not_surfaces(tmp_path: Path) -> None:
+    backend = _kinded_backend(
+        tmp_path,
+        [
+            _edge("https://www.acme.test/app", "p", kind="page"),
+            _edge("https://www.acme.test/style.css", "ver", kind="css"),
+            _edge("https://www.acme.test/bundle.js", "ver", kind="js"),
+        ],
+    )
+    derived = derive_surfaces(backend)
+    assert {(s.url, s.param) for s in derived.surfaces} == {
+        ("https://www.acme.test/app", "p")
+    }
+    assert derived.report["dropped_by_kind"] == {"css": 1, "js": 1}
+    assert derived.report["candidates_after_filter"] == 1
+
+
+def test_the_extension_denylist_beats_a_mislabelled_kind(tmp_path: Path) -> None:
+    backend = _kinded_backend(
+        tmp_path, [_edge("https://www.acme.test/style.css", "ver", kind="page")]
+    )
+    derived = derive_surfaces(backend)
+    assert derived.surfaces == []
+    assert derived.report["dropped_by_extension"] == 1
+
+
+def test_a_tracker_parameter_on_a_page_is_dropped(tmp_path: Path) -> None:
+    backend = _kinded_backend(
+        tmp_path,
+        [
+            _edge("https://www.acme.test/app", "utm_source", kind="page"),
+            _edge("https://www.acme.test/app", "q", kind="page"),
+        ],
+    )
+    derived = derive_surfaces(backend)
+    assert [s.param for s in derived.surfaces] == ["q"]
+    assert derived.report["dropped_tracker"] == 1
+
+
+def test_an_edge_without_a_kind_is_kept(tmp_path: Path) -> None:
+    # "No claim" is not "an asset": the filter refuses what the data says is an
+    # asset, never what it says nothing about.
+    backend = _kinded_backend(
+        tmp_path, [{"type": "observed_parameter", "from": "url:https://www.acme.test/app", "to": "parameter:q", "props": {}}]
+    )
+    derived = derive_surfaces(backend)
+    assert [(s.url, s.param) for s in derived.surfaces] == [("https://www.acme.test/app", "q")]
+
+
+# --------------------------------------------------------------------------- #
+# B4 — the fair cut at the surface cap
+# --------------------------------------------------------------------------- #
+
+
+def _candidate(url: str, param: str, where: str = "query", score: int = 10) -> dict:
+    return {"url": url, "param": param, "where": where, "score": score, "capability": "public_param"}
+
+
+def test_the_cap_seats_every_class_before_any_class_gets_a_second() -> None:
+    """A first-come slice would spend the whole cap on one class.
+
+    The rule is stated and blind to techniques: it cannot arrange for a
+    technique to arm, it only guarantees that a class the pool contains is not
+    crowded out by a class that happens to sort first.
+    """
+    from service.vuln_engine.seed.from_graph import fair_selection
+
+    pool = [_candidate(f"https://t.example/q{i}", "p") for i in range(6)]
+    pool += [_candidate("https://t.example/comment", "author", where="body")]
+    pool += [_candidate("https://t.example/s", "s", where="body")]
+
+    chosen, report = fair_selection(pool, 3)
+
+    assert [row["where"] for row in chosen] == ["query", "body", "body"]
+    assert report["classes"] == {"query:p": 1, "body:author": 1, "body:s": 1}
+    assert report["skipped_cap"] == 5  # 8 candidates, 3 seats
+    # The ordinary slice this replaces, for contrast: three query surfaces.
+    assert {row["where"] for row in pool[:3]} == {"query"}
+
+
+def test_the_fair_cut_is_deterministic_and_keeps_within_class_order() -> None:
+    from service.vuln_engine.seed.from_graph import fair_selection
+
+    pool = [_candidate(f"https://t.example/{i}", "p") for i in range(4)]
+    pool.append(_candidate("https://t.example/body", "x", where="body"))
+
+    first, _ = fair_selection(pool, 4)
+    second, _ = fair_selection(pool, 4)
+    assert [row["url"] for row in first] == [row["url"] for row in second]
+    assert [row["url"] for row in first][:2] == [
+        "https://t.example/0",
+        "https://t.example/body",
+    ]
+
+
+def test_a_class_larger_than_the_cap_does_not_hide_the_others() -> None:
+    from service.vuln_engine.seed.from_graph import fair_selection
+
+    pool = [_candidate(f"https://t.example/{i}", "p") for i in range(100)]
+    pool.append(_candidate("https://t.example/b", "x", where="body"))
+
+    chosen, _ = fair_selection(pool, 2)
+    assert {row["where"] for row in chosen} == {"query", "body"}
+
+
+# --------------------------------------------------------------------------- #
+# a live observation outranks an archive-derived `historical` verdict
+# --------------------------------------------------------------------------- #
+
+
+def test_a_body_observation_promotes_a_historical_url() -> None:
+    from service.vuln_engine.seed import from_graph
+
+    node = {"props": {"evidence_state": "historical"}}
+
+    refused = from_graph._new_report(True)
+    assert from_graph._evidence_refuses(node, refused, include_historical=False)
+
+    promoted = from_graph._new_report(True)
+    assert not from_graph._evidence_refuses(
+        node, promoted, include_historical=False, live_observation=True
+    )
+    assert promoted["promoted_by_live_observation"] == 1
+    assert promoted["skipped_historical_evidence"] == 0
+
+
+def test_a_dead_url_is_refused_whatever_it_observed() -> None:
+    from service.vuln_engine.seed import from_graph
+
+    node = {"props": {"evidence_state": "dead"}}
+    report = from_graph._new_report(True)
+    assert from_graph._evidence_refuses(
+        node, report, include_historical=False, live_observation=True
+    )
+    assert report["skipped_dead_evidence"] == 1

@@ -26,6 +26,7 @@ which is what lets the urlscan source send its optional ``api-key``.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass
 
@@ -40,6 +41,24 @@ USER_AGENT = "attackbot-recon-url-endpoint/1.0 (+asset-pipeline)"
 
 #: Statuses worth retrying: the public APIs' own transient failure modes.
 RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+
+
+class RateLimiter:
+    """Token-bucket-ish limiter: at most `rate_per_sec` calls per second,
+    shared across threads if the same instance is reused."""
+
+    def __init__(self, rate_per_sec: float):
+        self._min_interval = 1.0 / rate_per_sec
+        self._lock = threading.Lock()
+        self._last_call = 0.0
+
+    def wait(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            elapsed = now - self._last_call
+            if elapsed < self._min_interval:
+                time.sleep(self._min_interval - elapsed)
+            self._last_call = time.monotonic()
 
 
 @dataclass(frozen=True)
@@ -104,6 +123,7 @@ def get(
     connect_timeout: float = HTTP_CONNECT_TIMEOUT,
     retries: int = HTTP_RETRIES,
     max_bytes: int = HTTP_MAX_BYTES,
+    rate_limiter: RateLimiter | None = None,
 ) -> HttpResult:
     """GET *url*, returning a :class:`HttpResult` — never raising.
 
@@ -119,6 +139,8 @@ def get(
     last_error = "unknown error"
 
     for attempt in range(1, attempts + 1):
+        if rate_limiter:
+            rate_limiter.wait()
         try:
             with requests.get(
                 url,

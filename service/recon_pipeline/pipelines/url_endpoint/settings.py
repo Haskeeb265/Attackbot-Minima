@@ -29,6 +29,8 @@ Environment overrides
 ``URL_VALIDATE_MAX_URLS``                  candidates validated per run (200)
 ``URL_VALIDATE_MAX_PER_HOST``             candidates validated per host (25)
 ``URL_VALIDATE_TTL``                       reuse window for a measurement, s (86400)
+``URL_FORMS``                              run the form-parameter stage (on)
+``URL_FORMS_MAX_PAGES``                    pages fetched for forms per run (40)
 ``URL_VALIDATE_RATE_LIMIT``                requests/second handed to httpx (5)
 ``URL_VALIDATE_THREADS``                   concurrent httpx workers (10)
 ``URL_HTTPX_IMAGE``                        image carrying httpx (port_service_host_image)
@@ -172,3 +174,17 @@ JSCRAWL_ENABLED = env_flag("URL_JSCRAWL", True)
 #: "what the JavaScript says" — the one remaining recall lever after convergence.
 JSCRAWL_MAX_BUNDLES = env_int("URL_JSCRAWL_MAX_BUNDLES", 120)
 HTTPX_IMAGE = os.getenv("URL_HTTPX_IMAGE", "port_service_host_image").strip() or "port_service_host_image"
+
+
+# --------------------------------------------------------------------------- #
+# Forms — the body/parameter surface the URL and JS stages cannot see
+# --------------------------------------------------------------------------- #
+
+#: Run the form-parameter stage.  Off means no page body is fetched and the stage
+#: writes an ``enabled: false`` report, the same stated-passive shape as jscrawl.
+FORMS_ENABLED = env_flag("URL_FORMS", True)
+
+#: Pages fetched per run.  Deduplicated by ``(host, path)`` before the cap is
+#: applied, and the pages the cap excludes are counted, so a bounded run and a
+#: broken one stay distinguishable.
+FORMS_MAX_PAGES = env_int("URL_FORMS_MAX_PAGES", 40)

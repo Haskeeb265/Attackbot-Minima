@@ -87,9 +87,11 @@ def test_the_real_technique_folders_are_discovered() -> None:
         "idor_differential",
         "oob_fetch",
         "sqli_blind_time",
+        "ssti",
         "xss_dom",
         "xss_reflected",
         "xss_stored",
+        "xxe",
     ]
     assert registry.problems == []
 
@@ -104,9 +106,9 @@ def test_the_manifest_table_is_what_a_report_embeds() -> None:
 def test_a_lookup_of_an_unknown_technique_says_what_is_known() -> None:
     with pytest.raises(
         KeyError,
-        match="known: command_injection, generic_differential, idor_differential, oob_fetch, sqli_blind_time, xss_dom, xss_reflected, xss_stored",
+        match="known: command_injection, generic_differential, idor_differential, oob_fetch, sqli_blind_time, ssti, xss_dom, xss_reflected, xss_stored, xxe",
     ):
-        TechniqueRegistry.discover().get("ssti")
+        TechniqueRegistry.discover().get("no_such_technique")
 
 
 def test_a_throw_away_package_registers_what_qualifies(fake_package: str) -> None:

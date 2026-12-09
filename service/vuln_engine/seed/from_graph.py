@@ -122,6 +122,49 @@ REMOTE_FETCH_PARAM_HINTS: frozenset[str] = frozenset(
     }
 )
 
+#: Asset kinds whose parameters are cache-busters, not inputs. The graph's
+#: ``props.kind`` is the *evidence record's* own classification and this module
+#: is where a selection policy may use it: the graph stays complete, the seed
+#: stops proposing ``?ver=`` on a stylesheet as if a server read it. An absent
+#: kind is "no claim" and is kept — this filter refuses what the data says is an
+#: asset, never what it says nothing about.
+NON_INPUT_KINDS: frozenset[str] = frozenset(
+    {"css", "js", "font", "image", "media", "static"}
+)
+
+#: Kinds that are inputs worth probing: a page query parameter, and a form
+#: control observed by the ``url_endpoint:forms`` stage.  ``json`` is deliberately
+#: absent — a key in an embedded JSON document is evidence that a document
+#: contains that name, not that the server reads it from a request; the graph
+#: keeps the observation, the engine refuses to spend a probe on it.
+INPUT_KINDS: frozenset[str] = frozenset({"page", "form"})
+
+#: Observation kinds that only exist because a live stage fetched the page in
+#: this engagement.  A URL carrying one is *not* merely historical: the archive
+#: said the URL exists, and the form stage then fetched it and read its body.
+LIVE_OBSERVATION_KINDS: frozenset[str] = frozenset({"form", "json"})
+
+#: Defence in depth for a mislabelled ``page`` edge: a URL whose path ends in an
+#: asset extension is an asset whatever the extractor said. Path evidence is the
+#: stronger signal; this is cheap and independent of extractor drift.
+ASSET_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".css", ".js", ".mjs", ".map", ".png", ".jpg", ".jpeg", ".gif",
+        ".svg", ".webp", ".ico", ".woff", ".woff2", ".ttf", ".otf",
+        ".mp4", ".webm", ".pdf", ".avif", ".bmp",
+    }
+)
+
+#: Analytics/link-attribution parameters. These pass the kind gate on a page and
+#: are consumed by other sites' analytics, not by the target's logic; probing
+#: them burns host budget without testing anything. Kept small and exact.
+TRACKER_PARAMS: frozenset[str] = frozenset(
+    {
+        "gclid", "fbclid", "msclkid", "igshid", "dclid", "yclid",
+        "_ga", "_gl", "mc_cid", "mc_eid", "ref", "si", "s_kwcid",
+    }
+)
+
 #: ``observed_parameter`` edge types carry where the parameter was seen. The
 #: literal is the graph vocabulary's own spelling
 #: (``pipelines/graph_normalize/vocabulary.py``) — duplicated here because the
@@ -198,31 +241,50 @@ def _evidence_state_of(node: dict[str, Any]) -> str:
     return str((node.get("props") or {}).get("evidence_state") or "").strip().lower()
 
 
-def _locations_of(backend: Any, node_id: str) -> dict[str, str]:
-    """``{param node id: location}`` from this URL node's parameter edges.
+def _locations_of(backend: Any, node_id: str) -> dict[str, tuple[str, str]]:
+    """``{param node id: (location, kind)}`` from this URL node's edges.
 
-    The edge — not the parameter node — carries ``props.location`` (one
-    parameter name may be observed in several places on several URLs, so the
-    location belongs to the *pair*). A backend without ``edges_of``, or one
-    that errors, yields an empty map: every candidate then falls back to the
-    engine's ``query`` default, which is exactly the pre-location behavior.
+    The edge — not the parameter node — carries ``props.location`` and
+    ``props.kind`` (one parameter name may be observed in several places on
+    several URLs, so both belong to the *pair*). A backend without ``edges_of``,
+    or one that errors, yields an empty map: every candidate then falls back to
+    the engine's ``query`` default and the no-kind survival rule, which is
+    exactly the pre-location, pre-kind behavior.
     """
-    locations: dict[str, str] = {}
+    rows: dict[str, tuple[str, str]] = {}
     edges_of = getattr(backend, "edges_of", None)
     if not callable(edges_of):
-        return locations
+        return rows
     try:
         edges = edges_of(node_id)
     except Exception:  # noqa: BLE001 - one unreadable node must not stop the walk
-        return locations
+        return rows
     for edge in edges or ():
         if str(edge.get("type") or "") != EDGE_OBSERVED_PARAMETER:
             continue
         target = str(edge.get("to") or "")
-        location = str((edge.get("props") or {}).get("location") or "").strip().lower()
-        if target and location:
-            locations[target] = location
-    return locations
+        props = edge.get("props") or {}
+        location = str(props.get("location") or "").strip().lower()
+        kind = str(props.get("kind") or "").strip().lower()
+        if target and (location or kind):
+            rows[target] = (location, kind)
+    return rows
+
+
+def _is_asset_path(url: str) -> bool:
+    """True when the URL's path ends in a known asset extension."""
+    try:
+        path = (urlsplit(url).path or "").lower()
+    except ValueError:
+        return False
+    _head, dot, ext = path.rpartition(".")
+    return bool(dot) and f".{ext}" in ASSET_EXTENSIONS
+
+
+def _is_tracker(name: str) -> bool:
+    """True when *name* is an analytics/link-attribution parameter."""
+    lowered = name.lower()
+    return lowered in TRACKER_PARAMS or lowered.startswith("utm_")
 
 
 def _new_report(infer_remote_fetch: bool) -> dict[str, Any]:
@@ -234,7 +296,12 @@ def _new_report(infer_remote_fetch: bool) -> dict[str, Any]:
         "skipped_needs_review": 0,
         "skipped_dead_evidence": 0,
         "skipped_historical_evidence": 0,
+        "promoted_by_live_observation": 0,
         "skipped_unknown_location": 0,
+        "dropped_by_kind": {},
+        "dropped_by_extension": 0,
+        "dropped_tracker": 0,
+        "candidates_after_filter": 0,
         "locations": {},
         "services_considered": 0,
         "skipped_service_no_endpoint": 0,
@@ -248,7 +315,11 @@ def _new_report(infer_remote_fetch: bool) -> dict[str, Any]:
 
 
 def _evidence_refuses(
-    url_node: dict[str, Any], report: dict[str, Any], *, include_historical: bool
+    url_node: dict[str, Any],
+    report: dict[str, Any],
+    *,
+    include_historical: bool,
+    live_observation: bool = False,
 ) -> bool:
     """The evidence-state hard filter.
 
@@ -256,15 +327,26 @@ def _evidence_refuses(
     an experiment, and proposing it would spend the run's budget on refusals.
     ``historical`` is refused unless the operator opted in: an archived-URL
     candidate is a real claim, but one the *operator* should choose to spend
-    on, because recon could not measure it live. Every other state (including
-    an absent one) passes — the band, not this filter, is where evidence
-    strength ranks.
+    on, because recon could not measure it live.
+
+    ``live_observation`` is the exception, and it is evidence rather than an
+    exception to the rule: a ``form``/``json`` parameter edge exists only because
+    the form stage fetched this page and read its body during this engagement.
+    The node's ``historical`` state comes from the archive that first named the
+    URL, which is now the *weaker* fact — refusing the surface would throw away a
+    measurement recon actually made.  Promotions are counted, not silent.
+
+    Every other state (including an absent one) passes — the band, not this
+    filter, is where evidence strength ranks.
     """
     state = _evidence_state_of(url_node)
     if state == "dead":
         report["skipped_dead_evidence"] += 1
         return True
     if state == "historical" and not include_historical:
+        if live_observation:
+            report["promoted_by_live_observation"] += 1
+            return False
         report["skipped_historical_evidence"] += 1
         return True
     return False
@@ -303,9 +385,6 @@ def _candidates_for_url_node(
             report["skipped_needs_review"] += 1
             return []
 
-    if _evidence_refuses(url_node, report, include_historical=include_historical):
-        return []
-
     node_id = str(url_node.get("id") or f"url:{url}")
     try:
         params = backend.neighbors(node_id, edge_type=EDGE_OBSERVED_PARAMETER, direction="out")
@@ -316,6 +395,19 @@ def _candidates_for_url_node(
         return []
 
     locations = _locations_of(backend, node_id)
+    # A body observation means the page was fetched and parsed live (see
+    # ``_evidence_refuses``); it is the only fact that can override an
+    # archive-derived ``historical`` verdict.
+    live_observation = any(
+        kind in LIVE_OBSERVATION_KINDS for (_location, kind) in locations.values()
+    )
+    if _evidence_refuses(
+        url_node,
+        report,
+        include_historical=include_historical,
+        live_observation=live_observation,
+    ):
+        return []
     candidates: list[dict[str, Any]] = []
     for param_node in params:
         name = _param_name(param_node)
@@ -324,16 +416,33 @@ def _candidates_for_url_node(
         # The pair's location rides the edge; an unknown spelling is skipped,
         # never guessed into ``query`` — a mis-shaped probe is a wasted request
         # *and* a wrong experiment.
-        location = locations.get(str(param_node.get("id") or ""), "query")
+        location, kind = locations.get(str(param_node.get("id") or ""), ("query", ""))
+        if not location:
+            location = "query"
         if location not in _LOCATIONS:
             report["skipped_unknown_location"] += 1
             continue
         report["params_considered"] += 1
+        # Selection policy, not graph editing: the edge's kind is the evidence
+        # record's claim about what this parameter belongs to. A cache-buster on
+        # a stylesheet is not an input, and probing it spends a request to
+        # measure a CDN's caching, never the target's processing.
+        if kind in NON_INPUT_KINDS:
+            counts = report["dropped_by_kind"]
+            counts[kind] = counts.get(kind, 0) + 1
+            continue
+        if _is_asset_path(url):
+            report["dropped_by_extension"] += 1
+            continue
+        if kind in INPUT_KINDS and _is_tracker(name):
+            report["dropped_tracker"] += 1
+            continue
         report["locations"][location] = report["locations"].get(location, 0) + 1
         key = (url, name)
         if key in seen:
             continue
         seen.add(key)
+        report["candidates_after_filter"] += 1
         # Every capability the pair supports, not the strongest one alone: a
         # URL-shaped parameter is an ordinary public parameter *and* a
         # remote-fetch claim, and dropping either closes a technique's door
@@ -644,6 +753,71 @@ def _to_surface(candidate: dict[str, Any]) -> Surface:
     )
 
 
+def fair_selection(
+    candidates: list[dict[str, Any]], cap: int
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Cut *candidates* to *cap*, giving every surface class a seat first.
+
+    The rule, stated because a reordering must never be a matter of luck:
+
+        every distinct ``(where, parameter-name)`` class gets one surface
+        before any class gets a second; classes are visited in the order of
+        their first appearance in the already-ranked candidate list; within a
+        class the existing rank is kept.
+
+    Without it a cap over a pool that is 90% one class spends every slot on that
+    class: the measured pool was 45 ``(query, p)`` pairs, and once body surfaces
+    exist they would all have been cut by a first-come slice — the run would stay
+    at three techniques because of the ordering, which is exactly what the
+    anti-gaming rule forbids as a way to make a check pass.
+
+    The class key cannot see techniques, capabilities or hypotheses, so this
+    cannot "arrange" for a technique to arm; it only guarantees representation.
+    """
+    # Param-less surfaces (a service endpoint, a cloud bucket) are not a
+    # parameter class: grouping them as one would hand twenty identical-looking
+    # endpoint surfaces half the cap and halve the arm count — a fairness rule
+    # that starves the thing it was protecting.  They fill whatever the
+    # parameter classes leave, in their existing rank order.
+    parameterised = [c for c in candidates if str(c.get("param") or "")]
+    endpoint_only = [c for c in candidates if not str(c.get("param") or "")]
+
+    classes: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    order: list[tuple[str, str]] = []
+    for candidate in parameterised:
+        key = (str(candidate.get("where") or ""), str(candidate.get("param") or ""))
+        if key not in classes:
+            classes[key] = []
+            order.append(key)
+        classes[key].append(candidate)
+
+    chosen: list[dict[str, Any]] = []
+    taken: dict[tuple[str, str], int] = {key: 0 for key in order}
+    while len(chosen) < cap:
+        progressed = False
+        for key in order:
+            if len(chosen) >= cap:
+                break
+            index = taken[key]
+            if index < len(classes[key]):
+                chosen.append(classes[key][index])
+                taken[key] += 1
+                progressed = True
+        if not progressed:
+            break
+
+    if len(chosen) < cap:
+        chosen.extend(endpoint_only[: cap - len(chosen)])
+
+    selection = {
+        "cap": cap,
+        "classes": {f"{where}:{param}": count for (where, param), count in taken.items()},
+        "skipped_cap": len(candidates) - len(chosen),
+        "rule": "one surface per (where, parameter) class before any class gets a second",
+    }
+    return chosen, selection
+
+
 def derive_surfaces(
     backend: Any,
     *,
@@ -669,12 +843,10 @@ def derive_surfaces(
         infer_remote_fetch=infer_remote_fetch,
         include_historical=include_historical,
     )
-    if len(candidates) > max_surfaces:
-        report["truncated"] = True
-        report["dropped"] = len(candidates) - max_surfaces
-    else:
-        report["truncated"] = False
-    chosen = candidates[: max(1, max_surfaces)]
+    chosen, selection = fair_selection(candidates, max(1, max_surfaces))
+    report["truncated"] = len(candidates) > len(chosen)
+    report["dropped"] = len(candidates) - len(chosen)
+    report["selection"] = selection
     report["surfaces"] = len(chosen)
     report["remote_fetch_claims"] = sum(
         1
@@ -790,12 +962,10 @@ def candidates_for_nodes(
             )
         candidates.extend(new)
     candidates.sort(key=lambda row: (-row["score"], row["url"], row["param"]))
-    if len(candidates) > max_surfaces:
-        report["truncated"] = True
-        report["dropped"] = len(candidates) - max_surfaces
-    else:
-        report["truncated"] = False
-    chosen = candidates[: max(1, max_surfaces)]
+    chosen, selection = fair_selection(candidates, max(1, max_surfaces))
+    report["truncated"] = len(candidates) > len(chosen)
+    report["dropped"] = len(candidates) - len(chosen)
+    report["selection"] = selection
     report["surfaces"] = len(chosen)
     report["remote_fetch_claims"] = sum(
         1

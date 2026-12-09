@@ -243,10 +243,13 @@ def test_select_sources_rejects_an_unknown_skip() -> None:
         registry.select_sources(skip=["nope"])
 
 
-def test_run_all_marks_docker_sources_skipped_without_docker() -> None:
+def test_run_all_gau_is_no_longer_docker_skipped_without_docker() -> None:
+    """gau is now a native binary source; Docker unavailability no longer skips it."""
     results = registry.run_all(APEX, only=["gau"], docker_ok=False)
     assert len(results) == 1
-    assert results[0].skipped == "Docker is not available"
+    assert results[0].skipped is None
+    # No gau binary on PATH in this environment -> 0 URLs, not skipped
+    assert results[0].urls == 0
 
 
 def test_run_http_source_records_unavailable_as_failed_not_skipped(tmp_path: Path) -> None:

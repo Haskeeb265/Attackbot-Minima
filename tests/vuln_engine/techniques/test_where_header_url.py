@@ -12,7 +12,8 @@ grades require.
 
 from __future__ import annotations
 
-from urllib.parse import quote
+import json
+from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 
@@ -107,12 +108,35 @@ def test_the_canary_lands_in_the_path_placeholder_on_a_url_surface() -> None:
     assert "{q}" not in spec.detail["url"]
 
 
-def test_query_body_and_path_surfaces_keep_the_classic_canary() -> None:
-    for where in ("query", "body", "path"):
-        spec = xss_probes.canary_spec(_hypothesis(_surface(where)))
-        assert spec.detail["url"] == (
-            f"http://127.0.0.1:8080/api?q={quote(xss_probes.CANARY, safe='')}"
-        )
+def test_a_query_surface_keeps_the_classic_canary() -> None:
+    spec = xss_probes.canary_spec(_hypothesis(_surface("query")))
+    assert spec.detail["url"] == (
+        f"http://127.0.0.1:8080/api?q={quote(xss_probes.CANARY, safe='')}"
+    )
+
+
+def test_a_body_surface_sends_the_canary_in_the_body_both_ways() -> None:
+    # The payload must be physically in the declared position: a body surface's
+    # canary in the query string measures the query parser. Form and JSON are
+    # separate specs with separate ids, so the gate charges for both.
+    specs = xss_probes.canary_specs(_hypothesis(_surface("body")))
+    assert [spec.id for spec in specs] == [
+        f"{xss_probes.NAME}:canary:form",
+        f"{xss_probes.NAME}:canary:json",
+    ]
+    form, as_json = specs
+    assert form.detail["method"] == as_json.detail["method"] == "POST"
+    # Decoded, not substring-matched: a form percent-encodes and a JSON body
+    # escapes, and both must still carry the canary verbatim after parsing.
+    assert parse_qs(form.detail["content"])["q"] == [xss_probes.CANARY]
+    assert json.loads(as_json.detail["content"])["q"] == xss_probes.CANARY
+    assert form.detail["url"] == as_json.detail["url"] == "http://127.0.0.1:8080/api"
+
+
+def test_a_path_surface_sends_the_canary_in_the_path() -> None:
+    spec = xss_probes.canary_spec(_hypothesis(_surface("path")))
+    assert quote(xss_probes.CANARY, safe="") in urlsplit(spec.detail["url"]).path
+    assert not urlsplit(spec.detail["url"]).query
 
 
 def test_header_and_url_surfaces_emit_a_canary_but_no_browser_probes() -> None:
@@ -168,6 +192,10 @@ def test_the_stock_registry_accepts_header_and_url_at_the_gate() -> None:
     from service.vuln_engine.seed.validate import validate_seed
 
     seed = EngagementSeed(
-        target="127.0.0.1", surfaces=(_surface("header"), _surface("url"))
+        target="127.0.0.1",
+        surfaces=(
+            _surface("header"),
+            _surface("url", url="http://127.0.0.1:8080/api/users/{q}"),
+        ),
     )
     assert validate_seed(seed, registry) == []

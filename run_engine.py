@@ -78,6 +78,10 @@ from service.vuln_engine.seed import (  # noqa: E402
     merge_surfaces,
 )
 from service.vuln_engine.seed.validate import validate_seed  # noqa: E402
+from service.vuln_engine.seed.from_manual import (  # noqa: E402
+    derive_surfaces as derive_manual_surfaces,
+    ManualSeedError,
+)
 from service.vuln_engine.registry import TechniqueRegistry  # noqa: E402
 from service.vuln_engine.scheduler.campaign import Budget, Campaign, CampaignReport  # noqa: E402
 from service.vuln_engine.scheduler.driver import Engine, RunReport  # noqa: E402
@@ -732,9 +736,11 @@ def check_seed_where(profile: Profile) -> int:
     for problem in problems:
         _out(f"  surface refused: {problem.surface.key} — {problem.reason}")
     print(
-        f"error: {len(problems)} declared surface(s) cannot run: their where value "
-        "is accepted by no registered technique (the engine refuses loudly rather "
-        "than skipping silently). Drop them, or re-declare at query/body/path.",
+        f"error: {len(problems)} declared surface(s) cannot run: each reason is "
+        "spelled above (a where value no registered technique accepts, or a "
+        "position an aim cannot build a request for). The engine refuses loudly "
+        "rather than skipping silently or aborting mid-run. Drop them, or "
+        "re-declare so the probe has somewhere to aim.",
         file=sys.stderr,
     )
     return 2
@@ -872,6 +878,16 @@ def main(argv: list[str] | None = None) -> int:
         help=(
             "propose surfaces from URL nodes recon marked historical (dead nodes "
             "are always skipped; historical ones are an operator opt-in)"
+        ),
+    )
+    parser.add_argument(
+        "--seed-file",
+        default="",
+        metavar="PATH",
+        help=(
+            "load operator-declared surfaces from a YAML/JSON seed file "
+            "(see service/vuln_engine/seed/example_manual_surfaces.yaml); "
+            "recon-independent, runs even when no graph_state.json exists"
         ),
     )
     parser.add_argument(
@@ -1144,6 +1160,22 @@ def main(argv: list[str] | None = None) -> int:
         )
         if graph_seed.get("truncated"):
             _out(f"  capped at {args.max_surfaces} ({graph_seed.get('dropped', 0)} dropped)")
+
+    # Manual seed path -- recon-independent: operator-declared surfaces from a
+    # YAML/JSON file.  Runs even when no graph_state.json exists, which is the
+    # point when the passive archive sources can't produce anything.
+    if args.seed_file:
+        try:
+            manual = derive_manual_surfaces(args.seed_file)
+        except ManualSeedError as exc:
+            print(f"seed file: {exc}", file=sys.stderr)
+            return 2
+        declared = list(profile.seed.surfaces)
+        profile.seed = EngagementSeed(
+            target=profile.target,
+            surfaces=tuple(merge_surfaces(declared, manual)),
+        )
+        _out(f"seed file: {len(manual)} surface(s) from {args.seed_file}")
 
     profile.browser_driver = args.driver
     profile.cookies = "; ".join(args.cookie)

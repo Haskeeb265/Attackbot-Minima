@@ -1699,3 +1699,66 @@ def test_a_third_party_resolution_never_registers_a_scope_address(tmp_path: Path
     )
     registered = merge._register_dns_scope(merge.MergeResult(model=model), scope)
     assert registered == 0
+
+
+def test_a_url_node_carries_its_hosts_scope_verdict(tmp_path: Path) -> None:
+    """The verdict a consumer needs is per URL, not per domain.
+
+    A link a page carried to somebody else's site is a URL node with no domain
+    node of its own, which is exactly the live-graph shape: 3 062 URL nodes and
+    eight domain nodes, every URL unannotated.  A consumer could not refuse a
+    foreign URL on the model's word because the model never carried one.
+    """
+    directories = _all_dirs(tmp_path)
+    urls_file = Path(directories["urls_dir"]) / "output" / "urls.jsonl"
+    rows = [
+        json.loads(line)
+        for line in urls_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    rows.append(
+        {
+            "url": "https://elsewhere.test/landing",
+            "host": "elsewhere.test",
+            "path": "/landing",
+            "kind": "page",
+        }
+    )
+    _jsonl(urls_file, rows)
+
+    # ``_all_dirs`` writes the fixture fresh on every call, so run from the same
+    # directory set the foreign URL was appended to (a second accidental write
+    # would silently drop the row this test exists to observe).
+    report = main.run_pipeline(
+        APEX,
+        output_dir=tmp_path / "out",
+        scope=ScopeEngine.from_domain(APEX),
+        **{name: Path(path) for name, path in directories.items()},
+    )
+    document = _state(tmp_path / "out")
+
+    url_nodes = [row for row in document["nodes"] if row.get("kind") == "url"]
+    own = [row for row in url_nodes if row["props"].get("host") == f"www.{APEX}"]
+
+    # In scope URLs survive and carry the verdict a consumer needs.
+    assert own and all(row["props"]["scope_state"] == "in_scope" for row in own)
+
+    # The foreign URL does not survive: a scoped graph is the artifact this
+    # pipeline publishes, and a URL whose host is out of scope can never carry
+    # an in-scope verdict. The drop is counted per host — the receipt is the
+    # difference between "partitioned" and "never harvested".
+    assert [row for row in url_nodes if row["props"].get("host") == "elsewhere.test"] == []
+    assert report.partition["foreign_by_host"] == {"elsewhere.test": 1}
+    assert report.counts["url_nodes_dropped_foreign"] == 1
+
+    # Nothing is left blank, and the report says how the URL verdicts came out.
+    assert report.counts["urls_unannotated"] == 0
+    assert report.counts["urls_in_scope"] >= 1
+    assert (
+        report.counts["urls_in_scope"]
+        + report.counts["urls_needs_review"]
+        + report.counts["urls_out_of_scope"]
+        == len(url_nodes)
+    )
+    # The declared target survives partitioning whatever else happens.
+    assert any(row.get("id") == f"domain:{APEX}" for row in document["nodes"])

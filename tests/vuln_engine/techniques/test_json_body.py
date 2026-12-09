@@ -31,6 +31,7 @@ from service.vuln_engine.kernel.technique import (
     EngagementSeed,
     Surface,
 )
+from service.vuln_engine.registry import TechniqueRegistry
 from service.vuln_engine.scheduler.driver import Engine
 from service.vuln_engine.techniques import oob_fetch as oob_mod
 from service.vuln_engine.techniques import sqli_blind_time as technique_mod
@@ -185,11 +186,16 @@ def test_the_oob_sentinel_travels_in_the_body_not_the_url() -> None:
 
 def test_the_engine_proves_a_json_body_oob_claim(build_gate, clock) -> None:
     gate = build_gate()
+    full = TechniqueRegistry.discover()
+    oob_only = TechniqueRegistry(
+        [reg for reg in full.all() if reg.name == "oob_fetch"]
+    )
     engine = Engine(
         _body_seed(CAP_INFLUENCE_REMOTE_FETCH),
         gate=gate,
         log=gate.log,
         clock=clock,
+        registry=oob_only,
     )
     report = engine.run()
     assert report.counts["findings"] == 1

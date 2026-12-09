@@ -52,7 +52,7 @@ EXPECTED_ELICITORS = frozenset(
 #: `preconditions` — the four declared `gate_capabilities` tuples plus the
 #: OR-gate, whose eligibility is derived from the plan table instead.
 EXPECTED_GATE_DECLARERS = frozenset(
-    {"xss_reflected", "xss_dom", "sqli_blind_time", "command_injection"}
+    {"xss_reflected", "xss_dom", "sqli_blind_time", "command_injection", "ssti"}
 )
 GATE_DERIVER = "generic_differential"
 
@@ -133,7 +133,7 @@ def test_exactly_five_techniques_gate_differently() -> None:
         for registration in registry.all()
         if getattr(registration.technique, "gate_capabilities", None)
     } | {GATE_DERIVER}
-    assert len(differently) == 5
+    assert len(differently) == 6
     assert differently == EXPECTED_GATE_DECLARERS | {GATE_DERIVER}
 
 

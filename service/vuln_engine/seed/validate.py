@@ -29,6 +29,11 @@ from dataclasses import dataclass
 
 from ..kernel.technique import EngagementSeed, Surface
 from ..registry import TechniqueRegistry
+from ..techniques.common import (
+    PARAM_REQUIRED_WHERE,
+    URL_PLACEHOLDER_HINT,
+    has_url_placeholder,
+)
 
 #: The reason spelled on every where-refusal — one sentence, shared, so a
 #: report's reasons and a test's assertions read the same words. Since batch
@@ -73,19 +78,47 @@ def validate_seed(
     accepted = registry.accept_where()
     problems: list[SurfaceProblem] = []
     for surface in seed.surfaces:
-        if surface.where in accepted:
-            continue
-        problems.append(
-            SurfaceProblem(
-                surface=surface,
-                reason=(
-                    f"where={surface.where!r} is not accepted by any registered "
-                    f"technique's grammar (accepted: {', '.join(sorted(accepted))}); "
-                    f"{HEADER_URL_NOTE}"
-                ),
+        if surface.where not in accepted:
+            problems.append(
+                SurfaceProblem(
+                    surface=surface,
+                    reason=(
+                        f"where={surface.where!r} is not accepted by any registered "
+                        f"technique's grammar (accepted: {', '.join(sorted(accepted))}); "
+                        f"{HEADER_URL_NOTE}"
+                    ),
+                )
             )
-        )
+            continue
+        aim = aim_problem(surface)
+        if aim:
+            problems.append(SurfaceProblem(surface=surface, reason=aim))
     return problems
 
 
-__all__ = ["HEADER_URL_NOTE", "SurfaceProblem", "validate_seed"]
+def aim_problem(surface: Surface) -> str:
+    """Why this surface's declaration cannot be *aimed at*, or ``""``.
+
+    The where-gate asks whether some technique speaks this position; this asks
+    whether the declaration is buildable at the position it names. They are
+    different defects and a surface can have either: a ``where="url"`` surface
+    with no placeholder names a position techniques accept but no probe can put
+    a value into, and a ``where="body"`` surface with no parameter name is a
+    body nothing can be written into. Both used to survive assembly and fail at
+    request time, which is where the run aborted.
+    """
+    if surface.where == "url":
+        if not surface.param:
+            return "where='url' requires a parameter name (the path placeholder's name)"
+        if not has_url_placeholder(surface.url, surface.param):
+            return (
+                f"where='url' requires {URL_PLACEHOLDER_HINT} "
+                f"for parameter {surface.param!r}: {surface.url!r}"
+            )
+        return ""
+    if surface.where in PARAM_REQUIRED_WHERE and not surface.param:
+        return f"where={surface.where!r} requires a non-empty parameter name"
+    return ""
+
+
+__all__ = ["HEADER_URL_NOTE", "SurfaceProblem", "aim_problem", "validate_seed"]

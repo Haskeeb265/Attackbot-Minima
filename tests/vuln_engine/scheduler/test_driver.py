@@ -54,7 +54,7 @@ def _phase1_registry() -> TechniqueRegistry:
 
 
 def test_a_run_produces_a_finding_per_technique_by_different_classes(build_engine) -> None:
-    report = build_engine().run()
+    report = build_engine(registry=_phase1_registry()).run()
     classes = {finding["vuln_class"]: finding["evidence_class"] for finding in report.findings}
     assert classes == {"xss": "execution", "ssrf": "oob"}
     assert all(finding["independent"] for finding in report.findings)

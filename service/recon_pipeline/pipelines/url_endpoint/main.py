@@ -8,6 +8,7 @@ actually wants::
     extract   URLs -> endpoints, parameters, JS bundles, source maps, findings
     validate  policy-gated live HTTP check -> url_validation.jsonl (URL enriched)
     jscrawl   S24: fetch in-scope JS bundles, extract API surface -> js_endpoints.jsonl
+    forms     fetch in-scope pages, derive the form/body parameter surface
 
 Each stage is independently runnable and owns its own ``output/`` directory; this
 module adds only what belongs to the *whole* pipeline:
@@ -53,6 +54,8 @@ from .passive import pipeline as passive_mod
 from .passive.pipeline import URLS_FILE, run_passive_stage
 from .settings import (
     DEFAULT_SOURCE_TIMEOUT,
+    FORMS_ENABLED,
+    FORMS_MAX_PAGES,
     JSCRAWL_ENABLED,
     JSCRAWL_MAX_BUNDLES,
     OUTPUT_DIR,
@@ -79,6 +82,7 @@ JAVASCRIPT_FILE = "javascript.txt"
 JSCRAWL_FILE = "js_endpoints.jsonl"
 JSCRAWL_ENDPOINTS_FILE = "js_endpoints.txt"
 JSCRAWL_REPORT_FILE = "jscrawl_report.json"
+FORMS_REPORT_FILE = "forms_report.json"
 SOURCE_MAPS_FILE = "source_maps.txt"
 INTERESTING_FILE = "interesting.txt"
 HOSTS_FILE = "hosts.txt"
@@ -86,7 +90,7 @@ URLS_JSONL_FILE = "urls.jsonl"
 REPORT_FILE = "report.json"
 SUMMARY_FILE = "summary.json"
 
-ALL_STAGES: tuple[str, ...] = ("passive", "extract", "jscrawl", "validate")
+ALL_STAGES: tuple[str, ...] = ("passive", "extract", "jscrawl", "forms", "validate")
 
 
 @dataclass
@@ -243,25 +247,10 @@ def run_jscrawl_stage(
     # the same pair-plus-position unit the extract stage uses, and merged
     # append-only: rows already written by the extract stage are never edited.
     parameters_path = output_dir / PARAMETERS_JSONL_FILE
-    rows: list[dict[str, object]] = []
-    if parameters_path.exists():
-        for line in parameters_path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                rows.append(json.loads(line))
-    seen: set[tuple[object, object, object]] = {
-        (row.get("url"), row.get("parameter"), row.get("location", "query"))
-        for row in rows
-    }
-    merged = 0
-    for finding in findings:
-        for row in finding.parameter_observations():
-            key = (row["url"], row["parameter"], row["location"])
-            if key in seen:
-                continue
-            seen.add(key)
-            rows.append(row)
-            merged += 1
-    write_jsonl(parameters_path, rows)
+    merged = _merge_parameter_rows(
+        parameters_path,
+        (row for finding in findings for row in finding.parameter_observations()),
+    )
 
     report = {
         "stage": "jscrawl",
@@ -278,6 +267,120 @@ def run_jscrawl_stage(
     }
     _write_json(output_dir / JSCRAWL_REPORT_FILE, report)
     return report
+
+
+def _merge_parameter_rows(path: Path, rows: Iterable[dict[str, object]]) -> int:
+    """Append new ``(url, parameter, location)`` rows to ``parameters.jsonl``.
+
+    Append-only and deduplicated on the same triple the extract stage uses: rows
+    already written by an earlier stage are never edited, and a pair-plus-position
+    observed twice is one row.  Returns how many rows were added, which is what a
+    stage report needs — a stage that observed nothing and a stage that was not
+    run must not look alike.
+    """
+    existing: list[dict[str, object]] = []
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                existing.append(json.loads(line))
+    seen: set[tuple[object, object, object]] = {
+        (row.get("url"), row.get("parameter"), row.get("location", "query"))
+        for row in existing
+    }
+    merged = 0
+    for row in rows:
+        key = (row["url"], row["parameter"], row.get("location", "query"))
+        if key in seen:
+            continue
+        seen.add(key)
+        existing.append(row)
+        merged += 1
+    write_jsonl(path, existing)
+    return merged
+
+
+def run_forms_stage(
+    *,
+    output_dir: Path | str = OUTPUT_DIR,
+    scope=None,
+    fetcher=None,
+    enabled: bool | None = None,
+    max_pages: int | None = None,
+) -> dict[str, object]:
+    """Run the form-parameter stage (see :mod:`.forms` for the invariants).
+
+    Reads the ``page``-kind URLs the extract stage classified, fetches each one
+    through the *injected* fetcher (production passes the stealth transport's GET;
+    tests pass a table), and merges the derived rows into ``parameters.jsonl`` —
+    the same artifact and the same dedupe unit the extract and ``jscrawl`` stages
+    write.  The graph's ``observed_parameter`` edges then carry the body surface
+    with no change on the graph side.
+    """
+    from .forms import MAX_PAGES as DEFAULT_MAX
+    from .forms import crawl
+    from .normalize import KIND_PAGE
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    enabled = FORMS_ENABLED if enabled is None else enabled
+    budget = FORMS_MAX_PAGES if max_pages is None else max_pages
+    started = time.monotonic()
+
+    report_path = output_dir / FORMS_REPORT_FILE
+    if not enabled:
+        report: dict[str, object] = {"stage": "forms", "ok": True, "enabled": False}
+        _write_json(report_path, report)
+        return report
+
+    page_urls = [
+        str(row.get("url", ""))
+        for row in _read_jsonl(output_dir / URLS_JSONL_FILE)
+        if str(row.get("kind", "")) == KIND_PAGE and str(row.get("url", ""))
+    ]
+    if fetcher is None:
+        fetcher = _default_js_fetcher()
+
+    rows, counts = crawl(
+        sorted(page_urls), fetcher=fetcher, scope=scope, max_pages=budget
+    )
+    parameters_path = output_dir / PARAMETERS_JSONL_FILE
+    merged = _merge_parameter_rows(parameters_path, rows)
+
+    report = {
+        "stage": "forms",
+        "ok": True,
+        "enabled": True,
+        "seconds": round(time.monotonic() - started, 2),
+        "counts": {
+            **counts,
+            "form_max_pages": budget if max_pages is not None else DEFAULT_MAX,
+            "form_rows_merged": merged,
+        },
+        "outputs": {
+            "forms_report": report_path.as_posix(),
+            "parameters_jsonl": parameters_path.as_posix(),
+        },
+    }
+    _write_json(report_path, report)
+    return report
+
+
+def _read_jsonl(path: Path) -> list[dict[str, object]]:
+    """Read a JSONL artifact, tolerating a missing file (an earlier stage skipped)."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    rows: list[dict[str, object]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return rows
 
 
 def run_validation_stage(
@@ -345,6 +448,9 @@ def run_pipeline(
     js_fetcher=None,
     js_enabled: bool | None = None,
     max_js_bundles: int | None = None,
+    forms_fetcher=None,
+    forms_enabled: bool | None = None,
+    forms_max_pages: int | None = None,
     **stage_options: Any,
 ) -> UrlPipelineSummary:
     """Run the requested *stages* in order and write the combined artifacts.
@@ -459,6 +565,17 @@ def run_pipeline(
                 )
                 entry = dict(js_report)
                 if not js_report.get("ok", False):
+                    summary.ok = False
+            elif stage == "forms":
+                forms_report = run_forms_stage(
+                    output_dir=output_dir,
+                    scope=scope,
+                    fetcher=forms_fetcher,
+                    enabled=forms_enabled,
+                    max_pages=forms_max_pages,
+                )
+                entry = dict(forms_report)
+                if not forms_report.get("ok", False):
                     summary.ok = False
             else:
                 counts = run_extract_stage(_read_union(union_path), apex, output_dir=output_dir)

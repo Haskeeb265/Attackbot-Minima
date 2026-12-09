@@ -19,7 +19,13 @@ are plan rows has almost nothing to adapt. Two contract bends, both explicit:
 from __future__ import annotations
 
 from ...kernel.observation import Observation
-from ...kernel.technique import EngagementSeed, Hypothesis, ProbeSpec, Surface
+from ...kernel.technique import (
+    CAP_ACCESS_DIFFERS_BY_SESSION,
+    EngagementSeed,
+    Hypothesis,
+    ProbeSpec,
+    Surface,
+)
 from ...kernel.verdict import Candidate
 from . import hypothesis as hypothesis_mod
 from . import interpret as interpret_mod
@@ -47,12 +53,25 @@ class GenericDifferential:
         """
         self._bound_seed = seed
         eligible = plan_table_capabilities()
-        return [
+        surfaces = [
             surface
             for surface in seed.with_param()
             if surface.capability in eligible
             or surface.capabilities and (surface.capabilities & eligible)
         ]
+        # Eligibility must test the SAME predicate as ``hypotheses()``.  The
+        # plans in this technique are session plans: ``hypotheses_for_seed``
+        # returns nothing unless a surface declares
+        # ``access_differs_by_session``, so a run whose surfaces carry only
+        # ``public_param`` reported forty eligible surfaces and zero arms — the
+        # "silent arm" ``eligibility.py`` exists to prevent, live.  Returning no
+        # surfaces is the truthful answer: this technique has nothing to say
+        # about that world.
+        if not any(
+            surface.claims(CAP_ACCESS_DIFFERS_BY_SESSION) for surface in seed.surfaces
+        ):
+            return []
+        return surfaces
 
     def hypotheses(self, surface: Surface) -> list[Hypothesis]:
         """All of this technique's hypotheses, emitted exactly once.

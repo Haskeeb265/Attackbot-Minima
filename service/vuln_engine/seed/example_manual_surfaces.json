@@ -1,0 +1,32 @@
+{
+  "surfaces": [
+    {
+      "url": "https://target.example/render",
+      "parameter": "template",
+      "where": "body",
+      "capability": "public_param",
+      "label": "manual:ssti-shape"
+    },
+    {
+      "url": "https://target.example/api/import",
+      "parameter": "xml",
+      "where": "body",
+      "capability": "can_influence_remote_fetch",
+      "label": "manual:xxe-shape"
+    },
+    {
+      "url": "https://target.example/api/users/{id}",
+      "parameter": "id",
+      "where": "url",
+      "capability": "public_param",
+      "label": "manual:path-parameter"
+    },
+    {
+      "url": "https://target.example/search",
+      "parameter": "q",
+      "where": "query",
+      "capability": "http_response_reflects_input",
+      "label": "manual:reflected-input"
+    }
+  ]
+}
