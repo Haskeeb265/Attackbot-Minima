@@ -1,0 +1,49 @@
+{
+  "target": "demo.local",
+  "notes": [
+    "Canonical manual-seed example: real capabilities from the closed vocabulary",
+    "(public_param, http_response_reflects_input, can_influence_remote_fetch,",
+    "delayed_response, server_stores_input, access_differs_by_session,",
+    "cross_account_readable, script_execution), positions from the closed set",
+    "(query, body, path, header, url). The old example declared capability:",
+    "'ssti'/'xxe' which are not in the vocabulary and armed zero techniques."
+  ],
+  "surfaces": [
+    {
+      "url": "http://127.0.0.1:9009/render",
+      "param": "tpl",
+      "where": "query",
+      "capability": "public_param",
+      "note": "template renderer behind a query parameter; SSTI-class target"
+    },
+    {
+      "url": "http://127.0.0.1:9009/api/echo",
+      "param": "message",
+      "where": "body",
+      "capabilities": ["public_param", "http_response_reflects_input"],
+      "body_style": "json",
+      "note": "JSON echo endpoint; measured reflection declared up front"
+    },
+    {
+      "url": "http://127.0.0.1:9009/api/users/{id}/profile",
+      "param": "id",
+      "where": "path",
+      "capabilities": ["public_param", "access_differs_by_session"],
+      "note": "route-parameter IDOR surface; {id} placeholder required for where=path"
+    },
+    {
+      "url": "http://127.0.0.1:9009/api/search",
+      "param": "X-Trace-Id",
+      "where": "header",
+      "capability": "public_param",
+      "note": "header-position surface; param must be a valid header name"
+    },
+    {
+      "url": "http://127.0.0.1:9009/redirect?to={to}",
+      "param": "to",
+      "where": "url",
+      "capabilities": ["public_param", "can_influence_remote_fetch"],
+      "note": "URL-placeholder surface; {to} placeholder required for where=url"
+    }
+  ]
+}
