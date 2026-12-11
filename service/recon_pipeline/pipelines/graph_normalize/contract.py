@@ -9,6 +9,8 @@ a later stage on its own runs the earlier ones first (and says so in its
 
 from __future__ import annotations
 
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +82,11 @@ class GraphNormalizePipeline(BasePipeline):
     def __init__(self) -> None:
         self._facts: list[Any] | None = None
         self._result: Any = None
+        #: When this pass began.  The report's ``seconds`` must describe the whole
+        #: collect→merge→emit pass, not just the emit stage that writes it — a
+        #: 0.0 there read as "instant" for a build that took real time.
+        self._started_monotonic: float | None = None
+        self._started_at: str = ""
 
     def reset(self) -> None:
         """Re-collect from scratch, so a convergence round rebuilds the model.
@@ -91,6 +98,8 @@ class GraphNormalizePipeline(BasePipeline):
         """
         self._facts = None
         self._result = None
+        self._started_monotonic = time.monotonic()
+        self._started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
     # ------------------------------------------------------------------ #
 
@@ -123,17 +132,34 @@ class GraphNormalizePipeline(BasePipeline):
     def _collect(self, context: RunContext) -> dict[str, Any]:
         from .main import collect
 
-        self._facts = collect(**self._dir_options(context.options))
+        resolved = self._dir_options(context)
+        self._facts = collect(**resolved)
         rows = sum(source.rows_read for source in self._facts)
         missing = sum(1 for source in self._facts for _ in source.missing)
-        return {
+        # A sibling that did not write this run is read from its fixed folder (a
+        # useful fallback), and that fact is counted: those rows are *not* from
+        # this run, and a report that did not say so would let September's scan
+        # read as today's.
+        scoped_root = Path(context.artifacts_dir) if context.artifacts_dir else None
+        external = sorted(
+            key
+            for key, path in resolved.items()
+            if scoped_root is None or scoped_root not in Path(path).parents
+        )
+        payload: dict[str, Any] = {
             "ok": True,
             "counts": {
                 "sources": len(self._facts),
                 "rows_read": rows,
                 "artifacts_missing": missing,
+                "external_artifact_dirs": len(external),
             },
         }
+        if external:
+            payload["notes"] = [
+                "read from a fixed pipeline folder, not this run: " + ", ".join(external)
+            ]
+        return payload
 
     def _merge(self, context: RunContext) -> dict[str, Any]:
         from . import merge as merge_mod
@@ -160,7 +186,11 @@ class GraphNormalizePipeline(BasePipeline):
         from . import main, settings
 
         assert self._result is not None  # _merge ran immediately before
-        output_dir = Path(context.options.get("output_dir") or settings.OUTPUT_DIR)
+        output_dir = Path(
+            context.options.get("output_dir")
+            or context.artifact_output("graph_normalize", "output")
+            or settings.OUTPUT_DIR
+        )
 
         # One report shape *and one writer* for both entry points: the standalone
         # run and this contract build the report with the same function and write
@@ -170,6 +200,12 @@ class GraphNormalizePipeline(BasePipeline):
             context.target,
             facts=self._facts or [],
             result=self._result,
+            started_at=self._started_at or None,
+            seconds=(
+                time.monotonic() - self._started_monotonic
+                if self._started_monotonic is not None
+                else 0.0
+            ),
             max_orphans=settings.MAX_ORPHANS,
         )
         outputs = main.write_outputs(output_dir, self._result.model, report)
@@ -234,19 +270,36 @@ class GraphNormalizePipeline(BasePipeline):
         }
 
     @staticmethod
-    def _dir_options(options: dict[str, str]) -> dict[str, Any]:
-        """Let ``--set <stream>_dir=…`` point the readers at another checkout."""
+    def _dir_options(context: RunContext) -> dict[str, Any]:
+        """Where this stage reads each sibling's artifacts, most specific first.
+
+        1. ``--set <stream>_dir=…`` (an operator naming a directory);
+        2. this run's artifact root, when that sibling actually wrote there —
+           canonical runs read their *own* artifacts, not a previous run's;
+        3. the sibling's fixed folder (a single-pipeline invocation, or a
+           degraded run where the sibling did not run this time).
+
+        Rule 2 is the item-6 fix: two runs of one target can no longer blend.
+        Rule 3 is deliberate — reading nothing at all because the sibling was
+        skipped would turn "ports did not run" into "there are no ports".
+        """
+        options = context.options or {}
         mapping = {
-            "names": "names_dir",
-            "ports": "ports_dir",
-            "urls": "urls_dir",
-            "networks": "networks_dir",
+            "names": ("names_dir", "subdomain_domain_wildcards"),
+            "ports": ("ports_dir", "port_service_host"),
+            "urls": ("urls_dir", "url_endpoint"),
+            "networks": ("networks_dir", "asn_cidr"),
+            "cloud": ("cloud_dir", "cloud_resource"),
         }
         resolved: dict[str, Path] = {}
-        for key, argument in mapping.items():
+        for key, (argument, pipeline) in mapping.items():
             value = options.get(f"{key}_dir")
             if value:
                 resolved[argument] = Path(value)
+                continue
+            scoped = context.artifact_base(pipeline)
+            if scoped is not None and (scoped / "output").is_dir():
+                resolved[argument] = scoped
         return resolved
 
 

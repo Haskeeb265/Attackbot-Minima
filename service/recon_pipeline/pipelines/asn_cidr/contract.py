@@ -60,7 +60,12 @@ class AsnCidrPipeline(BasePipeline):
             return {**self._last, "note": f"artifacts already produced (stage {stage!r} is part of the same pass)"}
         from .main import run_pipeline
 
-        report = run_pipeline(context.target)
+        # Run-scoped artifacts when the platform supplies a run root; the fixed
+        # folder stays the default for direct module invocation and tests.
+        base = context.artifact_output("asn_cidr", "output")
+        report = run_pipeline(
+            context.target, **({"output_dir": base} if base is not None else {})
+        )
         self._last = {
             "ok": bool(report.ok),
             "counts": dict(report.counts),

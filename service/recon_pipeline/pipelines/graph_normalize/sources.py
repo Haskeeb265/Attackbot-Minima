@@ -54,6 +54,11 @@ STREAM_NAMES = (
     # cloud pipeline
     "buckets",
     "dangling",
+    # Every probe the cloud stage made, including the ones that found nothing.
+    # Without this stream the 75 derived candidates a run probes were dropped
+    # entirely: neither a node nor a count, so "we asked 75 times and the answer
+    # was absent" was indistinguishable from "the stage never ran".
+    "cloud_verdicts",
 )
 
 
@@ -67,11 +72,24 @@ class Artifact:
     rows: int = 0
     malformed: int = 0
 
+    @property
+    def state(self) -> str:
+        """``read``, ``empty`` or ``missing`` — the producer's own answer.
+
+        ``empty`` and ``missing`` are different facts and are now different words:
+        an artifact with zero rows means we asked and found nothing; an absent one
+        means we never asked.  Collapsing them made "the ports stage found no open
+        ports" indistinguishable from "the ports stage never ran".
+        """
+        if not self.exists:
+            return "missing"
+        return "read" if self.rows else "empty"
+
     def to_dict(self) -> dict[str, object]:
         return {
             "stream": self.stream,
             "path": str(self.path),
-            "state": "missing" if not self.exists else "read",
+            "state": self.state,
             "rows": self.rows,
             **({"malformed": self.malformed} if self.malformed else {}),
         }
@@ -86,6 +104,9 @@ class SourceFacts:
     skipped_reason: str = ""
     artifacts: list[Artifact] = field(default_factory=list)
     streams: dict[str, list[dict]] = field(default_factory=dict)
+    #: Facts *about* the artifacts rather than rows in them — the run window of
+    #: a producing stage, for instance, which is what makes freshness provable.
+    meta: dict[str, object] = field(default_factory=dict)
 
     def add(self, artifact: Artifact, rows: list[dict]) -> None:
         self.artifacts.append(artifact)
@@ -103,13 +124,31 @@ class SourceFacts:
     def malformed(self) -> int:
         return sum(artifact.malformed for artifact in self.artifacts)
 
+    @property
+    def status(self) -> str:
+        """The pipeline's own status, in the same four words the report counts.
+
+        ``skipped``: the source was switched off for this run.
+        ``read``:    at least one artifact contributed rows.
+        ``empty``:   the artifacts exist and every one of them is empty.
+        ``missing``: none of the artifacts exists.
+        """
+        if not self.enabled:
+            return "skipped"
+        if self.rows_read:
+            return "read"
+        if any(artifact.exists for artifact in self.artifacts):
+            return "empty"
+        return "missing"
+
     def to_dict(self) -> dict[str, object]:
         return {
             "source": self.name,
             "enabled": self.enabled,
             **({"skipped_reason": self.skipped_reason} if self.skipped_reason else {}),
+            "status": self.status,
             "rows_read": self.rows_read,
-            "missing": self.missing,
+            **({"missing": self.missing} if self.missing else {}),
             "malformed_lines": self.malformed,
             "artifacts": [artifact.to_dict() for artifact in self.artifacts],
         }
@@ -118,6 +157,17 @@ class SourceFacts:
 # --------------------------------------------------------------------------- #
 # readers
 # --------------------------------------------------------------------------- #
+
+
+def _json_object(path: Path) -> dict:
+    """Read a small JSON report; absent or unreadable is an empty object."""
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(read_text(path))
+    except (json.JSONDecodeError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 def _jsonl(stream: str, path: Path) -> tuple[Artifact, list[dict]]:
@@ -217,6 +267,14 @@ def read_urls(root: Path, *, enabled: bool = True) -> SourceFacts:
     ):
         artifact, rows = reader(stream, root / relative)
         facts.add(artifact, rows)
+    # The validation stage's own report is the *only* defensible freshness floor:
+    # a row is "this run" when it was measured at or after the run that produced
+    # it.  Without the report there is no floor, so nothing is fresh — silence is
+    # not evidence of recency.
+    report = _json_object(root / "output/validation.json")
+    started = str(report.get("started_at", "") or "")
+    if started:
+        facts.meta["validation_run_started_at"] = started
     return facts
 
 
@@ -244,6 +302,7 @@ def read_cloud(root: Path, *, enabled: bool = True) -> SourceFacts:
     for stream, relative, reader in (
         ("buckets", "output/buckets.jsonl", _jsonl),
         ("dangling", "output/dangling.jsonl", _jsonl),
+        ("cloud_verdicts", "output/verdicts.jsonl", _jsonl),
     ):
         artifact, rows = reader(stream, root / relative)
         facts.add(artifact, rows)

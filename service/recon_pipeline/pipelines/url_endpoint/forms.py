@@ -53,6 +53,9 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
+from . import params
+from .prefilter import now_iso
+
 #: Pages fetched per run.  A form is usually on a landing page, an account page or
 #: a search page, so the first few dozen pages of a target hold nearly all of the
 #: surface; a bigger cap buys mostly duplicates.  Overridable by ``URL_FORMS_MAX_PAGES``.
@@ -303,6 +306,7 @@ def json_rows(
                     "host": parts.hostname.lower(),
                     "location": LOCATION_BODY,
                     "kind": KIND_JSON,
+                    "classification": params.classify(name, kind=KIND_JSON),
                     "discovered_by": [discovered_by],
                 },
             )
@@ -353,6 +357,9 @@ def parameter_rows(
                 "host": parts.hostname.lower(),
                 "location": location,
                 "kind": KIND_FORM,
+                "classification": params.classify(
+                    control.name, kind=KIND_FORM, path=parts.path
+                ),
                 "discovered_by": [discovered_by],
             },
         )
@@ -366,6 +373,9 @@ def crawl(
     scope=None,
     max_pages: int = MAX_PAGES,
     max_bytes: int = MAX_PAGE_BYTES,
+    eligible=None,
+    max_per_host: int | None = None,
+    failures_out: list[dict[str, object]] | None = None,
 ) -> tuple[list[dict[str, object]], dict[str, int]]:
     """Fetch in-scope pages and derive their form parameters.
 
@@ -373,6 +383,13 @@ def crawl(
     session's GET, tests pass a table, exactly as ``jscrawl`` does.  A host without
     an in-scope verdict is refused *before* its page is requested, and the refusal
     is counted: a silent skip would be indistinguishable from a harvest gap.
+
+    ``eligible(host)`` is the validation-driven prefilter: a host the validation
+    stage measured silent is skipped and counted (``form_prefiltered``), never
+    silently dropped.  ``max_per_host`` keeps one big host from consuming the
+    whole page budget.  ``failures_out``, when given, receives one row per
+    attempted-and-failed fetch, so 1 400 timeouts stay visible instead of being a
+    number in a summary.
     """
     # ``form_`` prefix on every key: the summary merges stage counts flat, and
     # ``parameters``/``pages`` are already the extract stage's numbers.
@@ -390,9 +407,12 @@ def crawl(
         "form_rows": 0,
         "form_rows_capped": 0,
         "form_truncated": 0,
+        "form_prefiltered": 0,
+        "form_per_host_capped": 0,
     }
     seen_places: set[tuple[str, str]] = set()
     collected: list[dict[str, object]] = []
+    per_host: dict[str, int] = {}
 
     for page_url in page_urls:
         if counts["form_fetched"] >= max_pages:
@@ -413,9 +433,32 @@ def crawl(
                 counts["form_scope_refused"] += 1
                 continue
 
+        if eligible is not None and not eligible(host):
+            counts["form_prefiltered"] += 1
+            continue
+        if max_per_host is not None and per_host.get(host, 0) >= max_per_host:
+            counts["form_per_host_capped"] += 1
+            continue
+        per_host[host] = per_host.get(host, 0) + 1
+
         status, text = fetcher(page_url)
         if status is None or status >= 400 or not text:
             counts["form_failed"] += 1
+            if failures_out is not None:
+                failures_out.append(
+                    {
+                        "url": page_url,
+                        "host": host,
+                        "reason": (
+                            "no response"
+                            if status is None
+                            else f"http {status}"
+                            if status >= 400
+                            else "empty body"
+                        ),
+                        "observed_at": now_iso(),
+                    }
+                )
             continue
         counts["form_fetched"] += 1
 

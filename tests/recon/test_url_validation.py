@@ -507,6 +507,64 @@ def test_the_stage_writes_records_and_reports_each_state(tmp_path: Path) -> None
     assert report.selection["out_of_scope"] == 0
 
 
+def test_a_tool_that_never_ran_writes_no_unreachable_rows(tmp_path: Path, monkeypatch) -> None:
+    """A zero-measurement run writes nothing — the 43-row fabrication, pinned."""
+    output = tmp_path / "out"
+    urls = [f"https://www.{APEX}/login"]
+
+    def fake_probe(selected, **kwargs):
+        return probe.ProbeOutcome(
+            ok=False,
+            error="Docker is not available (is the daemon running?)",
+            urls=list(selected),
+            stdout="",
+        )
+
+    monkeypatch.setattr(validate.probe_mod, "probe", fake_probe)
+
+    report = validate.run_validate_stage(APEX, urls, output_dir=output, now=NOW, ttl=0)
+
+    assert report.ok is False
+    assert report.counts["selected"] == 1
+    assert report.counts["measured"] == 0
+    assert report.counts["unreachable"] == 0
+    assert report.counts["tool_omission"] == 0
+    assert report.counts["preserved"] == 0
+    assert not (output / validate.VALIDATIONS_FILE).exists()
+    assert any("no URL was measured" in note for note in report.notes)
+
+
+def test_a_batch_with_no_output_preserves_the_previous_artifact(tmp_path: Path) -> None:
+    output = tmp_path / "out"
+    urls = [f"https://www.{APEX}/login"]
+    _stage(output, urls, [_httpx_line()], ttl=3600)
+    before = (output / validate.VALIDATIONS_FILE).read_text(encoding="utf-8")
+
+    report, runner = _stage(output, urls, [], ttl=0)
+
+    assert runner.calls  # the tool was asked
+    assert report.counts["measured"] == 0
+    assert report.counts["preserved"] == 1
+    assert report.ok is False
+    after = (output / validate.VALIDATIONS_FILE).read_text(encoding="utf-8")
+    assert after == before, "a run that measured nothing must not rewrite the artifact"
+
+
+def test_a_url_absent_from_an_answering_batch_is_tagged_as_an_omission(tmp_path: Path) -> None:
+    output = tmp_path / "out"
+    answered = f"https://www.{APEX}/login"
+    silent = f"https://gone.{APEX}/"
+
+    report, _ = _stage(output, [answered, silent], [_httpx_line()], ttl=0)
+
+    records = validate.load_validations(output / validate.VALIDATIONS_FILE)
+    assert records[silent].state == validate.STATE_UNREACHABLE
+    assert records[silent].measurement_source == "tool-omission"
+    assert records[answered].measurement_source == ""
+    assert report.counts["tool_omission"] == 1
+    assert report.counts["measured"] == 1
+
+
 def test_revalidation_is_idempotent_within_the_ttl(tmp_path: Path) -> None:
     output = tmp_path / "out"
     urls = [f"https://www.{APEX}/login"]

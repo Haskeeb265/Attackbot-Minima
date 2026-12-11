@@ -256,6 +256,7 @@ class TestParameterLocations:
                 "host": "app.example.com",
                 "location": "query",
                 "kind": "js",
+                "classification": "semantic",
                 "discovered_by": ["url_endpoint:jscrawl"],
             }
         ]
@@ -357,6 +358,7 @@ class TestParameterMerge:
                 "host": "app.example.com",
                 "location": "query",
                 "kind": "js",
+                "classification": "semantic",
                 "discovered_by": ["url_endpoint:jscrawl"],
             }
         ]

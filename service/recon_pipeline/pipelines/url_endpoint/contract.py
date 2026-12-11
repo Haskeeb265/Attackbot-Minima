@@ -60,6 +60,11 @@ MANIFEST = Manifest(
     #: new input.  Declaring nothing is what makes that a decision rather than a
     #: default.
     repeat_stages=(),
+    #: httpx lives in the ports stage's image; without it validation falls back to
+    #: the native validator, which measures URLs correctly but with a Python TLS
+    #: fingerprint and no browser-grade crawls.  A degradation, never a block —
+    #: and one the report and every record's ``validation_tool`` name.
+    optional=("docker:port_service_host_image",),
 )
 
 
@@ -75,6 +80,19 @@ class UrlEndpointPipeline(BasePipeline):
         # stealth session, so their pacing, identity and quarantine are the run's
         # — not a second, unshaped request path.
         fetcher = _default_js_fetcher(context.stealth)
+        # Run-scoped artifacts: inside a platform run every artifact lands under
+        # ``<run-dir>/artifacts/url_endpoint/…``, so a second run cannot overwrite
+        # the first.  Outside one (direct module invocation, tests) the arguments
+        # are omitted and the pipeline keeps its fixed folder.
+        base = context.artifact_base("url_endpoint")
+        scoped = (
+            {
+                "output_dir": base / "output",
+                "passive_output_dir": base / "passive" / "output",
+            }
+            if base is not None
+            else {}
+        )
         summary = run_pipeline(
             context.target,
             stages=[stage],
@@ -83,6 +101,7 @@ class UrlEndpointPipeline(BasePipeline):
             validation_session=context.stealth,
             js_fetcher=fetcher,
             forms_fetcher=fetcher,
+            **scoped,
         )
         return {
             "ok": bool(summary.ok),

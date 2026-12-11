@@ -75,6 +75,7 @@ from .active import probe as probe_mod
 from .settings import (
     OUTPUT_DIR,
     PASSIVE_OUTPUT_DIR,
+    VALIDATE_BACKEND,
     VALIDATE_MAX_PER_HOST,
     VALIDATE_MAX_URLS,
     VALIDATE_TTL,
@@ -191,6 +192,13 @@ class ValidationRecord:
     #: Which tool produced this (``httpx`` today; a field, not a constant, so a
     #: second validator can coexist and still be distinguishable in the graph).
     tool: str = "httpx"
+    #: How the state was established.  ``""`` means the tool answered about this
+    #: URL.  ``tool-omission`` means the tool ran and answered about other URLs but
+    #: said nothing about this one, so the unreachable row records a *silent gap*
+    #: rather than an observed refusal.  Kept in the artifact because a consumer
+    #: that treats both the same is over-claiming, and the graph must be able to
+    #: tell them apart.
+    measurement_source: str = ""
     #: The candidate's own classification (``page``, ``api``, ``js``, …) from the
     #: extract stage, carried along because it is what made the URL a candidate
     #: in the first place.  Not the discovery *tool*: the templates's source is the
@@ -244,6 +252,8 @@ class ValidationRecord:
             payload["tech"] = list(self.tech)
         if self.kinds:
             payload["kinds"] = list(self.kinds)
+        if self.measurement_source:
+            payload["measurement_source"] = self.measurement_source
         return payload
 
     @classmethod
@@ -271,6 +281,7 @@ class ValidationRecord:
             validated_at=str(row.get("validated_at", "") or ""),
             tool=str(row.get("validation_tool", "") or "httpx"),
             kinds=[str(item) for item in _as_list(row.get("kinds"))],
+            measurement_source=str(row.get("measurement_source", "") or ""),
         )
 
 
@@ -649,6 +660,10 @@ def parse_httpx_jsonl(
         if not requested_url or (known and requested_url not in known):
             # A response for a URL we did not ask about is not ours to record.
             continue
+        # A backend may name itself on the line (the native validator does); the
+        # artifact then says which one measured instead of crediting httpx for
+        # everything.
+        line_tool = str(payload.get("tool") or tool)
         status = payload.get("status_code")
         status = int(status) if isinstance(status, int) and not isinstance(status, bool) else None
         failed = payload.get("failed") is True
@@ -661,7 +676,7 @@ def parse_httpx_jsonl(
                     alive=False,
                     error=error or "probe failed",
                     validated_at=validated_at,
-                    tool=tool,
+                    tool=line_tool,
                 )
             )
             continue
@@ -685,7 +700,7 @@ def parse_httpx_jsonl(
                 address=str(payload.get("host_ip") or payload.get("host") or ""),
                 error=error,
                 validated_at=validated_at,
-                tool=tool,
+                tool=line_tool,
             )
         )
     return _dedupe(records)
@@ -816,6 +831,7 @@ def run_validate_stage(
     enabled: bool = True,
     timeout: float | None = None,
     passive_dir: Path | str | None = None,
+    backend: str = VALIDATE_BACKEND,
 ) -> UrlValidationReport:
     """Validate the URL candidates *urls* that the policy gate allows.
 
@@ -900,6 +916,7 @@ def run_validate_stage(
         "output_dir": output_dir,
         "session": session,
         "run": run,
+        "backend": backend,
     }
     if timeout is not None:
         probe_kwargs["timeout"] = timeout
@@ -910,21 +927,30 @@ def run_validate_stage(
         probe.stdout,
         requested=[item.url for item in selection.selected],
         validated_at=validated_at,
+        tool=probe.tool,
     )
     answered = {record.url for record in records}
     missing = [item.url for item in selection.selected if item.url not in answered]
-    for url in missing:
-        # A candidate the tool never reported is *unreachable*, not "alive": a
-        # silent gap in a tool's output is not evidence of anything.
-        records.append(
-            ValidationRecord(
-                url=url,
-                state=STATE_UNREACHABLE,
-                error="no response line from the validation tool",
-                validated_at=validated_at,
-                tool=probe_mod.NAME,
+    # Silence is only evidence when the tool actually spoke.  A batch that
+    # produced no records at all — the tool never started, or failed before
+    # writing anything — measured nothing, and turning that into one
+    # ``unreachable`` row per candidate is how a Docker-missing run manufactured
+    # 43 of them.  Only a tool that answered about *some* URL can be said to have
+    # omitted another, and that omission is tagged so the graph can tell it apart
+    # from an observed refusal.
+    tool_spoke = bool(records) and not probe.error
+    if missing and tool_spoke:
+        for url in missing:
+            records.append(
+                ValidationRecord(
+                    url=url,
+                    state=STATE_UNREACHABLE,
+                    error="no response line from the validation tool",
+                    validated_at=validated_at,
+                    tool=probe.tool,
+                    measurement_source="tool-omission",
+                )
             )
-        )
 
     kinds_by_url = {item.url: item.kind for item in parsed if item.kind}
     for record in records:
@@ -932,7 +958,21 @@ def run_validate_stage(
         record.kinds = [kind] if kind else []
 
     merged = merge_validations(previous, records)
-    write_jsonl(validation_path, [merged[url].to_dict() for url in sorted(merged)])
+    preserved = 0
+    if records:
+        write_jsonl(validation_path, [merged[url].to_dict() for url in sorted(merged)])
+    else:
+        # A run that measured nothing writes nothing.  The previous artifact is
+        # left byte-identical: its rows are the last thing anyone actually
+        # measured, and this run has no evidence to replace them with.
+        merged = dict(previous)
+        preserved = len(previous)
+        if selection.selected:
+            reason = probe.error or "the validation tool produced no output"
+            report.notes.append(
+                f"no URL was measured ({reason}); {preserved} previous record(s) "
+                "preserved and nothing written"
+            )
 
     by_state: dict[str, int] = {}
     for record in merged.values():
@@ -957,6 +997,14 @@ def run_validate_stage(
         "unreachable": sum(
             1 for record in measured if record.state == STATE_UNREACHABLE
         ),
+        # The tool spoke but not about this URL — an unreachable row with a
+        # different provenance, counted separately from an observed failure.
+        "tool_omission": sum(
+            1 for record in records if record.measurement_source == "tool-omission"
+        ),
+        # Records from previous runs left untouched because this run measured
+        # nothing.  Non-zero here is the honest fingerprint of a broken tool.
+        "preserved": preserved,
         "records": len(merged),
         "records_stale": sum(
             1
@@ -971,6 +1019,10 @@ def run_validate_stage(
     if probe.error:
         report.ok = False
         report.notes.append(f"validation tool failed: {probe.error}")
+    elif selection.selected and not records:
+        # The tool exited cleanly and still said nothing about any selected URL.
+        # Zero measurements is not success, whatever the exit code said.
+        report.ok = False
 
     report.finished_at = _utc_now()
     report.seconds = time.monotonic() - started

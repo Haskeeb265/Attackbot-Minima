@@ -35,6 +35,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
+from . import params
 from .normalize import (
     KIND_API,
     KIND_JS,
@@ -193,6 +194,11 @@ def parameter_observations(parsed: Iterable[ParsedUrl]) -> list[dict[str, object
                     "host": item.host,
                     "location": "query",
                     "kind": item.kind,
+                    # Advisory only: the row keeps every observation, and the
+                    # label says what kind of input this looks like.
+                    "classification": params.classify(
+                        name, kind=item.kind, path=item.path
+                    ),
                     "discovered_by": ["url_endpoint:passive"],
                 },
             )

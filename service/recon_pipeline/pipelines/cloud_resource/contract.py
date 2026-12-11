@@ -25,14 +25,18 @@ MANIFEST = Manifest(
     description=(
         "Harvests candidate storage-bucket names from the sibling artifacts "
         "(CNAMEs, URLs, JS bundles, endpoints, brand shapes), then probes the "
-        "providers for existence. Probes touch the providers, never the target; "
-        "dangling CNAME claims are the takeover detector's raw material."
+        "providers for existence, then fingerprint-checks dangling CNAME claims "
+        "for takeover. Probes touch the providers, never the target."
     ),
     provides=("CloudResource",),
     consumes=("subdomain_domain_wildcards", "url_endpoint"),
     stages=(
         Stage("harvest", "sibling artifacts + brand shapes -> candidate names"),
         Stage("probe", "one GET per candidate against its provider -> verdicts"),
+        Stage(
+            "takeover",
+            "fingerprint-matched dangling CNAME check -> takeover verdicts (policy-gated)",
+        ),
     ),
     passive_only=True,
     #: Candidate bucket names — the pipeline's own discovery surface.
@@ -67,11 +71,23 @@ class CloudResourcePipeline(BasePipeline):
     def run(self, stage: str, context: RunContext) -> dict[str, Any]:
         from .main import run_pipeline
 
-        report = run_pipeline(
-            context.target,
-            stages=[stage],
-            output_dir=context.options.get("output_dir") or _output_dir(),
-        )
+        # Run-scoped layout: probes under the run root, and the sibling reads
+        # pointed at the *same run's* artifacts — a second run's names/URLs are
+        # not this run's claims.
+        base = context.artifact_base("cloud_resource")
+        scoped: dict[str, Any] = {}
+        if base is not None:
+            scoped = {
+                "output_dir": base / "output",
+                "passive_output_dir": base / "passive" / "output",
+            }
+            for sibling in ("subdomain_domain_wildcards", "url_endpoint"):
+                sibling_base = context.artifact_base(sibling)
+                if sibling_base is not None and sibling_base.is_dir():
+                    scoped["names_dir" if sibling == "subdomain_domain_wildcards" else "urls_dir"] = sibling_base
+        kwargs: dict[str, Any] = dict(scoped)
+        kwargs.setdefault("output_dir", context.options.get("output_dir") or _output_dir())
+        report = run_pipeline(context.target, stages=[stage], **kwargs)
         return {
             "ok": bool(report.ok),
             "counts": dict(report.counts),

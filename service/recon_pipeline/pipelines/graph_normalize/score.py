@@ -108,6 +108,10 @@ SOURCE_KEY = {
     # applied one asset kind over.
     "cloud_resource:probe": "cloud-verified-live",
     "cloud_resource:dangling": "cloud-verified-live",
+    # A cloud *verdict* is a probe of a candidate our own naming rules produced.
+    # It confirms the bucket exists, not that the target exposes it — so it scores
+    # as a derivation, not as the live-confirmation weight the probe stream gets.
+    "cloud_resource:verdicts": "cloud-verdict-derived",
 }
 
 #: A live validation is our own measurement of the URL itself, so it maps to the
@@ -151,6 +155,7 @@ SOURCE_CATEGORY: dict[str, str] = {
     "asn_cidr:asns": CATEGORY_CONTEXT,
     "cloud_resource:probe": CATEGORY_ACTIVE,
     "cloud_resource:dangling": CATEGORY_ACTIVE,
+    "cloud_resource:verdicts": CATEGORY_PASSIVE,
 }
 
 #: The artifact label the URL pipeline's validation stage writes.
@@ -168,6 +173,16 @@ def _validated_dead(node: norm.Node) -> bool:
     return str(node.props.get("validation_state", "")) in DEAD_VALIDATION_STATES
 
 
+def _validation_fresh(node: norm.Node) -> bool:
+    """True only when the merge proved the row belongs to this validation run."""
+    return bool(node.props.get("validation_fresh"))
+
+
+def _has_measurement(node: norm.Node) -> bool:
+    """True when this node has a validation row of its own (not a redirect target)."""
+    return bool(str(node.props.get("validated_at", "")).strip())
+
+
 def _bucket_dangling(node: norm.Node) -> bool:
     return str(node.props.get("outcome", "")) in DEAD_BUCKET_OUTCOMES
 
@@ -182,6 +197,10 @@ _EXTRA_SIGNALS: dict[str, tuple[int, str]] = {
     "url-validated-live": (
         engine.W_LIVE_CONFIRMATION,
         "source: live URL validation (this run)",
+    ),
+    "cloud-verdict-derived": (
+        engine.W_WORDLIST_DERIVATION,
+        "cloud candidate derived from naming patterns (probe outcome recorded)",
     ),
     "cloud-verified-live": (
         engine.W_LIVE_CONFIRMATION,
@@ -288,6 +307,22 @@ def score_model(
                 # what it says, and letting the live-confirmation weight stand on
                 # a 404 would make the penalty a rounding error.
                 continue
+            if source == VALIDATION_SOURCE and not _validation_fresh(node):
+                if not _has_measurement(node):
+                    # A redirect target carries the source label but no row of its
+                    # own: nothing was measured here, so it contributes nothing.
+                    continue
+                # A genuine measurement from an earlier run.  Still evidence —
+                # just not live confirmation, and the audit says which.
+                stamp = str(node.props.get("validated_at", ""))[:10]
+                asset.signals.append(
+                    engine.Signal(
+                        weight=engine.W_PASSIVE_DNS,
+                        reason=f"source: URL validation measured {stamp} (not this run)",
+                        kind="source:url-validated-stale",
+                    )
+                )
+                continue
             kind = _source_key(node, source, allocated_by)
             if kind is None:
                 unknown.add(source)
@@ -364,7 +399,11 @@ def _evidence_state(node: norm.Node) -> str:
     and the state are independent answers to two different questions.
     """
     categories = {SOURCE_CATEGORY.get(source, CATEGORY_CONTEXT) for source in node.sources}
-    verified = bool(node.props.get("alive")) and CATEGORY_ACTIVE in categories
+    # "Actively verified" is a claim about *now*: a measurement taken this run
+    # that found the asset serving.  Before this rule, merely carrying an active
+    # source was enough, which promoted 355 unmeasured redirect targets and 90
+    # month-old rows to the same state as a fresh 200.
+    verified = _validation_fresh(node) and bool(node.props.get("serving"))
     if node.kind == vocab.CLOUD:
         # A bucket's own probe is its aliveness: open/auth_required verified the
         # resource exists, dangling measured it absent.  No ``alive`` prop here —
@@ -379,10 +418,19 @@ def _evidence_state(node: norm.Node) -> str:
         )
     return engine.evidence_state(
         verified_alive=verified and not _validated_dead(node),
+        # A negative measurement is still a measurement, whenever it was taken.
         verified_dead=_validated_dead(node),
         needs_review=str(node.props.get("scope_state", "")) == "needs_review",
-        active=CATEGORY_ACTIVE in categories,
-        historical=CATEGORY_HISTORICAL in categories,
+        # Provenance strength is not a measurement.  For URLs the only active
+        # source is the validation row itself, so passing it here would re-admit
+        # exactly what `verified` just refused (an unanswered or errored probe).
+        # Other kinds keep the rule, where an active source *is* our own work.
+        active=CATEGORY_ACTIVE in categories and node.kind != vocab.URL,
+        # A measured URL that is not fresh is still *measured*: its row is
+        # historical evidence, and saying "unverified" while the score rests on
+        # that row would contradict itself.  (`verified_dead` precedes this and
+        # is not affected — a negative measurement stays a measurement.)
+        historical=CATEGORY_HISTORICAL in categories or _has_measurement(node),
         passive=CATEGORY_PASSIVE in categories,
     )
 

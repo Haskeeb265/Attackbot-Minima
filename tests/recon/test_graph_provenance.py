@@ -149,7 +149,7 @@ REDIRECT_TARGET = f"https://www.{APEX}/home"
 URL_ERRORED = f"http://legacy.{APEX}/broken"
 
 
-def _urls(root: Path) -> Path:
+def _urls(root: Path, *, validation_report: bool = True) -> Path:
     directory = root / "urls"
     _jsonl(
         directory / "output" / "urls.jsonl",
@@ -219,6 +219,20 @@ def _urls(root: Path) -> Path:
             },
         ],
     )
+    if validation_report:
+        # The producing run's own report is the freshness floor: a row is "this
+        # run" only when it is at or after the run that wrote it.  A fixture
+        # without this file models a copied artifact whose recency is unprovable.
+        (directory / "output" / "validation.json").write_text(
+            json.dumps(
+                {
+                    "started_at": "2026-09-18T00:00:00+00:00",
+                    "finished_at": "2026-09-18T00:01:00+00:00",
+                    "counts": {"measured": 4},
+                }
+            ),
+            encoding="utf-8",
+        )
     return directory
 
 
@@ -269,11 +283,11 @@ def _scope(*extra_networks: str) -> ScopeEngine:
     return engine_
 
 
-def _run(root: Path, output: Path, **overrides):
+def _run(root: Path, output: Path, *, validation_report: bool = True, **overrides):
     kwargs = {
         "names_dir": _names(root),
         "ports_dir": _ports(root),
-        "urls_dir": _urls(root),
+        "urls_dir": _urls(root, validation_report=validation_report),
         "networks_dir": _networks(root),
         "scope": _scope(),
         **overrides,
@@ -388,6 +402,30 @@ def test_a_live_url_is_verified_and_scores_like_a_measurement(tmp_path: Path) ->
     assert live["evidence_state"] == engine.EVIDENCE_ACTIVELY_VERIFIED
     assert live["score"] >= engine.W_LIVE_CONFIRMATION
     assert live["band"] in (engine.BAND_HIGH, engine.BAND_CORE)
+
+
+def test_a_measurement_the_run_report_does_not_cover_is_stale_not_live(tmp_path: Path) -> None:
+    """Without the producing report, recency is unprovable — so it is not live."""
+    output = tmp_path / "out"
+    _run(tmp_path, output, validation_report=False)
+    node = _nodes(output)[f"url:{URL_LIVE}"]
+
+    assert node["props"]["validation_fresh"] is False
+    assert node["evidence_state"] == engine.EVIDENCE_HISTORICAL
+    assert node["score"] < engine.W_LIVE_CONFIRMATION
+    assert any("not this run" in line for line in node["score_audit"])
+
+
+def test_a_redirect_target_has_no_measurement_of_its_own(tmp_path: Path) -> None:
+    output = tmp_path / "out"
+    _run(tmp_path, output)
+    target = _nodes(output)[f"url:{REDIRECT_TARGET}"]
+
+    # It is where a measured request landed, not something we measured.
+    assert target["props"].get("validation_via_redirect") is True
+    assert "validation_state" not in target["props"]
+    assert "validated_at" not in target["props"]
+    assert target["evidence_state"] != engine.EVIDENCE_ACTIVELY_VERIFIED
 
 
 def test_an_unvalidated_url_stays_a_historical_claim(tmp_path: Path) -> None:

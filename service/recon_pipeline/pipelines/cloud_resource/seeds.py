@@ -37,6 +37,10 @@ ORIGIN_EXPLICIT = "explicit"
 
 #: The sibling artifacts this stage reads (paths relative to each pipeline root).
 RECORDS_REL = "active/output/records.jsonl"
+#: CNAMEs observed by the names stage *outside* the Docker image.  Read because
+#: ``records.jsonl`` requires that image: without this artifact a missing image
+#: silently removes the entire dangling-CNAME finding class.
+CNAME_REL = "active/output/cname_records.jsonl"
 LIVE_HOSTS_REL = "output/live_hosts.txt"
 URLS_JSONL_REL = "output/urls.jsonl"
 URLS_TXT_REL = "passive/output/urls.txt"
@@ -270,6 +274,7 @@ def harvest(
     refusals: list[tuple[str, str, str]] = []
     counts: dict[str, int] = {
         "cname_claims": 0,
+        "cname_observations": 0,
         "url_claims": 0,
         "js_claims": 0,
         "endpoint_claims": 0,
@@ -302,6 +307,28 @@ def harvest(
                                 value,
                                 claimant=claimant,
                             )
+
+        # The CNAME observation artifact: one row per host asked, with ``cname``
+        # set only when the answer was one.  A failure row is not a claim.
+        cname_path = names_root / CNAME_REL
+        if _note_state(states, counts, "cname-records", cname_path, read_jsonl):
+            for row in read_jsonl(cname_path):
+                target = str(row.get("cname", "")).strip()
+                if not target:
+                    continue
+                claimant = str(row.get("host", "")).strip()
+                for provider, name in providers.match_provider(target):
+                    counts["cname_observations"] += 1
+                    _add(
+                        rows,
+                        refusals,
+                        name,
+                        provider,
+                        ORIGIN_CNAME,
+                        "cname_records.jsonl",
+                        target,
+                        claimant=claimant,
+                    )
 
         # ------------------------------------------------------------------ #
         # 2. URL claims — the URL pipeline's union (jsonl preferred, txt fallback)

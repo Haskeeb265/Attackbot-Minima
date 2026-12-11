@@ -43,6 +43,10 @@ MANIFEST = Manifest(
     #: under newly-resolved parents.  A round that added only addresses or URLs
     #: would re-resolve the same names — the requests the ledger exists to save.
     repeat_on=("host",),
+    #: Active resolution, the permutation generator and the passive Docker sources
+    #: all run out of the names image; without it the pipeline produces no live
+    #: hosts at all.
+    requires=("docker:subdomain_domain_wildcards_image",),
 )
 
 
@@ -52,7 +56,21 @@ class NamesPipeline(BasePipeline):
     def run(self, stage: str, context: RunContext) -> dict[str, Any]:
         from .main import run_pipeline
 
-        summary = run_pipeline(context.target, stages=[stage])
+        # Run-scoped layout: the union artifact and each stage's own directory
+        # land under ``<run-dir>/artifacts/subdomain_domain_wildcards/…``, which
+        # is exactly the relative layout the graph's reader expects.
+        base = context.artifact_base("subdomain_domain_wildcards")
+        scoped: dict[str, Any] = {}
+        if base is not None:
+            scoped = {
+                "output_dir": base / "output",
+                "stage_dirs": {
+                    "passive": base / "passive" / "output",
+                    "active": base / "active" / "output",
+                    "permutation": base / "permutation" / "output",
+                },
+            }
+        summary = run_pipeline(context.target, stages=[stage], **scoped)
         return {
             "ok": bool(summary.ok),
             "counts": dict(summary.counts),

@@ -54,6 +54,7 @@ from ..settings import (
     VALIDATE_RATE_LIMIT,
     VALIDATE_THREADS,
 )
+from . import native as native_mod
 
 log = logging.getLogger("url.active.probe")
 
@@ -84,6 +85,13 @@ class ProbeOutcome:
     skipped: str | None = None
     stdout_path: Path | None = None
     log_path: Path | None = None
+    #: ``docker`` or ``native``: which backend actually measured.  Always named,
+    #: because a silent backend switch is indistinguishable from fidelity.
+    backend: str = ""
+    #: Why a fallback happened (empty when the preferred backend ran).
+    fallback: str = ""
+    #: The name recorded on each validation row (``httpx`` or ``native:<t>``).
+    tool: str = NAME
 
     @property
     def ran(self) -> bool:
@@ -95,6 +103,10 @@ class ProbeOutcome:
             "seconds": round(self.seconds, 2),
             "probed": len(self.urls),
         }
+        if self.backend:
+            payload["backend"] = self.backend
+        if self.fallback:
+            payload["fallback"] = self.fallback
         if self.skipped:
             payload["skipped"] = self.skipped
         if self.error:
@@ -179,8 +191,16 @@ def probe(
     run: Runner | None = None,
     suffix: str = "validation-",
     image: str = HTTPX_IMAGE,
+    backend: str = "auto",
 ) -> ProbeOutcome:
-    """Validate *urls* over HTTP, one canonical URL per input line."""
+    """Validate *urls* over HTTP, one canonical URL per input line.
+
+    ``backend`` is ``docker`` (httpx in the ports image), ``native`` (this
+    package's Python validator) or ``auto`` — Docker when it is genuinely usable,
+    native otherwise.  ``auto`` never returns "unavailable": that is the point of
+    having a second backend.  Whichever ran is named in the outcome and in every
+    record's ``validation_tool``.
+    """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     stdout_path = output_dir / f"{suffix}httpx.jsonl"
@@ -216,6 +236,17 @@ def probe(
         else None,
     )
 
+    chosen = _backend_for(backend, image) if run is None else "docker"
+    if chosen == "native":
+        log.info("validating %d URL candidate(s) natively (no Docker image)", len(targets))
+        return _native_outcome(
+            targets,
+            output_dir=output_dir,
+            suffix=suffix,
+            session=session,
+            fallback=("" if backend == "native" else "Docker image not usable"),
+        )
+
     log.info("validating %d URL candidate(s) over HTTP", len(targets))
     try:
         if run is None:
@@ -233,16 +264,47 @@ def probe(
         else:
             container = run(NAME, args, output_dir=output_dir)
     except ToolImageMissingError as exc:
+        if backend == "auto":
+            # Between the decision and the call the image went away (or a stale
+            # probe said it was there).  Falling back is correct only when the
+            # operator asked for ``auto``; an explicit ``docker`` must fail loudly.
+            return _native_outcome(
+                targets,
+                output_dir=output_dir,
+                suffix=suffix,
+                session=session,
+                fallback=str(exc),
+            )
         return ProbeOutcome(
-            ok=False, error=str(exc), stdout_path=stdout_path, log_path=log_path
+            ok=False,
+            error=str(exc),
+            backend="docker",
+            stdout_path=stdout_path,
+            log_path=log_path,
         )
     except DockerTimeoutError as exc:
         return ProbeOutcome(
-            ok=False, error=str(exc), stdout_path=stdout_path, log_path=log_path
+            ok=False,
+            error=str(exc),
+            backend="docker",
+            stdout_path=stdout_path,
+            log_path=log_path,
         )
     except DockerUnavailableError as exc:
+        if backend == "auto":
+            return _native_outcome(
+                targets,
+                output_dir=output_dir,
+                suffix=suffix,
+                session=session,
+                fallback=str(exc),
+            )
         return ProbeOutcome(
-            ok=False, error=str(exc), stdout_path=stdout_path, log_path=log_path
+            ok=False,
+            error=str(exc),
+            backend="docker",
+            stdout_path=stdout_path,
+            log_path=log_path,
         )
 
     seconds = float(getattr(container, "seconds", 0.0))
@@ -269,6 +331,76 @@ def probe(
         error=error or None,
         stdout_path=stdout_path,
         log_path=log_path,
+        backend="docker",
+    )
+
+
+def _backend_for(requested: str, image: str) -> str:
+    """Resolve ``auto`` to the strongest backend that can actually run."""
+    if requested in {"docker", "native"}:
+        return requested
+    try:
+        return "docker" if docker_ready(image) else "native"
+    except Exception:  # noqa: BLE001 - a broken probe must not lose the measurement
+        return "native"
+
+
+def docker_ready(image: str) -> bool:
+    """True when Docker *and* the image are usable — the precondition for httpx."""
+    from service.recon_pipeline.platform.common.docker_tool import docker_available
+
+    return docker_available() and image_exists(image)
+
+
+def _native_outcome(
+    urls: list[str],
+    *,
+    output_dir: Path,
+    suffix: str,
+    session: object | None,
+    fallback: str = "",
+) -> ProbeOutcome:
+    """Measure natively and write the stream where the Docker path would."""
+    stdout_path = output_dir / f"{suffix}native.jsonl"
+    log_path = output_dir / f"{suffix}native.log"
+    try:
+        result = native_mod.probe(urls, session=session)
+    except native_mod.NativeUnavailable as exc:
+        return ProbeOutcome(
+            ok=False,
+            error=str(exc),
+            backend="native",
+            stdout_path=stdout_path,
+            log_path=log_path,
+        )
+    text = result.stdout()
+    stdout_path.parent.mkdir(parents=True, exist_ok=True)
+    stdout_path.write_text(text, encoding="utf-8", newline="\n")
+    log_path.write_text(
+        f"backend: {result.tool}\nfetched: {len(result.lines)}\n"
+        + (f"fallback: {fallback}\n" if fallback else "")
+        + (f"error: {result.error}\n" if result.error else ""),
+        encoding="utf-8",
+        newline="\n",
+    )
+    if result.skipped:
+        return ProbeOutcome(
+            skipped=result.skipped,
+            backend="native",
+            stdout_path=stdout_path,
+            log_path=log_path,
+        )
+    return ProbeOutcome(
+        ok=result.ok,
+        seconds=result.seconds,
+        urls=list(urls),
+        stdout=text,
+        error=result.error or None,
+        stdout_path=stdout_path,
+        log_path=log_path,
+        backend="native",
+        fallback=fallback,
+        tool=result.tool,
     )
 
 

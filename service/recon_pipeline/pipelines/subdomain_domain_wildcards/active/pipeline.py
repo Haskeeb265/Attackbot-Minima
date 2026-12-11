@@ -78,6 +78,7 @@ from ..passive.pipeline import (  # noqa: F401  (policy constants, shared vocabu
 )
 from ..passive.wildcard import Resolver, detect_wildcards, filter_wildcard_noise
 from . import axfr as axfr_mod
+from . import cname as cname_mod
 from . import enrich as enrich_mod
 from . import resolvers as resolver_mod
 from .resolve import (
@@ -154,6 +155,8 @@ class ActiveReport:
     steps: list[dict[str, object]] = field(default_factory=list)
     axfr: list[dict[str, object]] = field(default_factory=list)
     records: dict[str, object] = field(default_factory=dict)
+    #: CNAME observation (Docker-free), the takeover detector's input.
+    cname: dict[str, object] = field(default_factory=dict)
     http: dict[str, object] = field(default_factory=dict)
     counts: dict[str, int] = field(default_factory=dict)
     #: Stealth layer state: transport and its limits, identities, pacing, the DNS
@@ -624,6 +627,27 @@ def run_active_stage(
         report.records = enriched.to_dict()
         if not enriched.ok:
             report.ok = False
+
+        # 10b. CNAME observation, outside the image.  ``dnsx`` is asked for CNAME
+        #      records, but that pass needs the names image; when the image is
+        #      absent there are no records at all and the cloud pipeline's
+        #      dangling-CNAME finding disappears with them.  This asks the one
+        #      question that finding needs through the validated resolver pool
+        #      (dnspython, already a dependency), and records every answer and
+        #      every failure.  Hosts whose CNAME dnsx already reported are not
+        #      asked twice.
+        known_cnames = {
+            host
+            for host, record_set in (enriched.records or {}).items()
+            if (record_set.records or {}).get("cname")
+        }
+        observed = cname_mod.observe(
+            enrichment_names,
+            output_dir=output_dir,
+            resolvers=getattr(pool, "valid", ()),
+            known=known_cnames,
+        )
+        report.cname = observed.to_dict()
 
     # 11. Opt-in HTTP probe.
     if http and live:

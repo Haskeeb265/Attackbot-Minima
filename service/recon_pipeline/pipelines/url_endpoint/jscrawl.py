@@ -33,7 +33,8 @@ from urllib.parse import urljoin, urlparse
 
 from service.recon_pipeline.platform.common.io import read_jsonl, read_text, write_jsonl, write_lines
 
-from . import settings
+from . import params, settings
+from .prefilter import now_iso
 
 #: Cap on bundles fetched per run — the budget that bounds this stage's
 #: requests no matter how many bundles the harvest found.
@@ -221,6 +222,10 @@ class CrawlFinding:
                         "host": self.host,
                         "location": location,
                         "kind": "js",
+                        # Classified on the *endpoint's* path, not on the fact that
+                        # we read it out of JavaScript: a bundle mention is not
+                        # evidence the endpoint is a static asset.
+                        "classification": params.classify(name, path=self.path),
                         "discovered_by": ["url_endpoint:jscrawl"],
                     }
                 )
@@ -264,6 +269,9 @@ def crawl(
     scope=None,
     max_bundles: int = MAX_BUNDLES,
     timeout: float | None = None,
+    eligible=None,
+    max_per_host: int | None = None,
+    failures_out: list[dict[str, object]] | None = None,
 ) -> tuple[list[CrawlFinding], dict[str, int]]:
     """Fetch in-scope bundles and extract their endpoint surface.
 
@@ -271,6 +279,11 @@ def crawl(
     stealth session's GET, tests pass a table.  A host without an in-scope
     verdict is skipped *before* its bundle is requested; the count of those
     refusals is reported, because a silent skip would look like a harvest gap.
+
+    ``eligible(host)`` is the validation-driven prefilter (a host we measured
+    silent is not retried), ``max_per_host`` spreads the bundle budget across the
+    target instead of letting one CDN host consume it, and ``failures_out``
+    records every attempted-and-failed fetch instead of leaving only a count.
     """
     findings: list[CrawlFinding] = []
     # ``js_`` prefix on every key: the summary merges stage counts flat, and
@@ -284,8 +297,11 @@ def crawl(
         "js_parameters": 0,
         "js_source_maps": 0,
         "js_truncated": 0,
+        "js_prefiltered": 0,
+        "js_per_host_capped": 0,
     }
     seen_urls: set[str] = set()
+    per_host: dict[str, int] = {}
 
     for bundle_url in bundle_urls:
         if counts["js_fetched"] >= max_bundles:
@@ -303,9 +319,32 @@ def crawl(
                 counts["js_scope_refused"] += 1
                 continue
 
+        if eligible is not None and not eligible(host):
+            counts["js_prefiltered"] += 1
+            continue
+        if max_per_host is not None and per_host.get(host, 0) >= max_per_host:
+            counts["js_per_host_capped"] += 1
+            continue
+        per_host[host] = per_host.get(host, 0) + 1
+
         status, text = fetcher(bundle_url)
         if status is None or status >= 400 or not text:
             counts["js_failed"] += 1
+            if failures_out is not None:
+                failures_out.append(
+                    {
+                        "url": bundle_url,
+                        "host": host,
+                        "reason": (
+                            "no response"
+                            if status is None
+                            else f"http {status}"
+                            if status >= 400
+                            else "empty body"
+                        ),
+                        "observed_at": now_iso(),
+                    }
+                )
             continue
         counts["js_fetched"] += 1
         text = text[:MAX_BUNDLE_BYTES]

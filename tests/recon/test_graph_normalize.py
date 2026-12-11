@@ -1007,10 +1007,16 @@ def test_run_writes_the_model_and_says_it_wrote_no_graph(tmp_path: Path) -> None
 
     assert report.ok is True
     assert report.counts["sources_read"] == 4
-    # The cloud source is present but its empty artifacts carry no rows, so the
-    # rows-based counter reports it missing — "asked, found nothing", which the
-    # report deliberately does not distinguish from "absent" at this level.
-    assert report.counts["sources_missing"] == 1
+    # The cloud source is present and its artifacts are empty.  That is "asked,
+    # found nothing" — a different word from "absent" now, so the two can no
+    # longer be read as the same number.
+    assert report.counts["sources_empty"] == 1
+    assert report.counts["sources_missing"] == 0
+    cloud = next(row for row in report.sources if row["source"] == "cloud_resource")
+    assert cloud["status"] == "empty"
+    # The fixture writes buckets/dangling and no verdicts file, so the per-artifact
+    # states say both things: present-and-empty, and never written.
+    assert {item["state"] for item in cloud["artifacts"]} <= {"empty", "missing"}
     assert report.counts["malformed_lines"] == 0
     assert report.counts["nodes"] > 0 and report.counts["edges"] > 0
     assert report.counts["graph_written"] == 0
@@ -1423,6 +1429,9 @@ def test_the_contract_runs_each_stage_against_a_run_context(tmp_path: Path) -> N
         target=APEX, options=options, scope=ScopeEngine.from_domain(APEX)
     )
 
+    # A round boundary: this is what the runner calls before stage 1, and it is
+    # what makes the report's ``seconds`` cover the whole pass.
+    PIPELINE.reset()
     collected = PIPELINE.run("collect", context)
     merged = PIPELINE.run("merge", context)
     emitted = PIPELINE.run("emit", context)
@@ -1442,6 +1451,10 @@ def test_the_contract_runs_each_stage_against_a_run_context(tmp_path: Path) -> N
     assert on_disk["counts"]["graph_written"] == 0
     assert on_disk["counts"]["registered_networks"] == 1
     assert on_disk["nodes_by_kind"]["network"] == 1
+    # The clock describes collect→merge→emit.  It used to be hard-wired to 0.0 on
+    # this path, which read as "instant" for a build that took real time.
+    assert on_disk["seconds"] > 0
+    assert on_disk["started_at"]
 
 
 def test_asking_for_a_later_stage_alone_runs_the_earlier_ones(tmp_path: Path) -> None:
@@ -1482,12 +1495,79 @@ def test_settings_point_at_the_sibling_pipeline_folders() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _cloud_dir(root: Path, buckets: list[dict], dangling: list[dict] | None = None) -> Path:
+def _cloud_dir(
+    root: Path,
+    buckets: list[dict],
+    dangling: list[dict] | None = None,
+    verdicts: list[dict] | None = None,
+) -> Path:
     """A cloud pipeline root carrying the given rows."""
     directory = root / "cloud"
     _jsonl(directory / "output" / "buckets.jsonl", buckets)
     _jsonl(directory / "output" / "dangling.jsonl", dangling or [])
+    _jsonl(directory / "output" / "verdicts.jsonl", verdicts or [])
     return directory
+
+
+def test_every_cloud_verdict_is_read_and_absence_creates_no_node(tmp_path: Path) -> None:
+    """The probe stream a run actually produces: mostly negatives.
+
+    Before this stream was read, 75 probes were neither a node nor a count —
+    "we asked 75 times and the answer was absent" looked exactly like "the cloud
+    stage never ran".  The rules: a verdict that found a resource becomes a node
+    carrying its evidence class; a verdict that ruled one out is counted and
+    creates nothing.
+    """
+    cloud = _cloud_dir(
+        tmp_path,
+        buckets=[],
+        verdicts=[
+            {
+                "name": "acme-assets",
+                "provider": "s3",
+                "state": "open",
+                "http_status": 200,
+                "probe_url": "https://acme-assets.s3.amazonaws.com/",
+                "evidence_class": "derived",
+                "origins": ["derived"],
+                "probed_at": "2026-12-11T02:52:58+00:00",
+            },
+            {
+                "name": "qbsco",
+                "provider": "azure",
+                "state": "dangling",
+                "code": "NoSuchBucket",
+                "http_status": 404,
+                "probe_url": "https://qbsco.blob.core.windows.net/",
+                "evidence_class": "derived",
+                "origins": ["derived"],
+                "probed_at": "2026-12-11T02:52:58+00:00",
+            },
+            {
+                "name": "qbscocdn",
+                "provider": "azure",
+                "state": "nxdomain_absent",
+                "http_status": None,
+                "evidence_class": "derived",
+                "origins": ["derived"],
+                "probed_at": "2026-12-11T02:52:58+00:00",
+            },
+        ],
+    )
+    output = tmp_path / "out"
+    report = _run(tmp_path, output, cloud_dir=cloud)
+    nodes = _nodes(output)
+
+    assert "cloud:s3:acme-assets" in nodes
+    found = nodes["cloud:s3:acme-assets"]
+    assert found["props"]["evidence_class"] == "derived"
+    assert found["props"]["outcome"] == "open"
+    # A naming guess does not earn the live-confirmation weight.
+    assert found["score"] <= engine.W_WORDLIST_DERIVATION
+    # The two absences are counted, and nothing was invented for them.
+    assert not any("qbsco" in node_id for node_id in nodes)
+    assert report.counts["cloud_verdicts"] == 3
+    assert report.counts["cloud_absent"] == 2
 
 
 def test_cloud_artifacts_become_cloud_nodes_with_cname_edges(tmp_path: Path) -> None:

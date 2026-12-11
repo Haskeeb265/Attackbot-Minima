@@ -213,8 +213,13 @@ def build_report(
     report.counts = {
         "nodes": len(model.nodes),
         "edges": len(model.edges),
-        "sources_read": sum(1 for source in enabled if source.rows_read),
-        "sources_missing": sum(1 for source in enabled if not source.rows_read),
+        # Four words, four counts: a source that was read, one that answered with
+        # nothing, one that was never there, and one the operator switched off.
+        # These used to be two (`read`/`missing`), which reported "we asked and
+        # found nothing" and "we never asked" as the same number.
+        "sources_read": sum(1 for source in enabled if source.status == "read"),
+        "sources_empty": sum(1 for source in enabled if source.status == "empty"),
+        "sources_missing": sum(1 for source in enabled if source.status == "missing"),
         "sources_skipped": sum(1 for source in facts if not source.enabled),
         "rows_read": sum(source.rows_read for source in enabled),
         "malformed_lines": sum(source.malformed for source in enabled),
@@ -239,6 +244,10 @@ def build_report(
         "urls_needs_review": url_scope.get("needs_review", 0),
         "urls_out_of_scope": url_scope.get("out_of_scope", 0),
         "urls_unannotated": url_scope.get("unannotated", 0),
+        # Cloud probes: every verdict read, and how many settled the candidate in
+        # the negative.  Without these, 75 probes were neither a node nor a number.
+        "cloud_verdicts": result.cloud_verdicts,
+        "cloud_absent": result.cloud_absent,
         "url_nodes_dropped_foreign": sum(result.foreign_urls_dropped.values()),
         "foreign_edges_dropped": sum(result.foreign_edges_dropped.values()),
         "orphaned_parameters_dropped": result.orphaned_parameters_dropped,

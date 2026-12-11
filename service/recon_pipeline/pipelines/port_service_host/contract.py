@@ -37,20 +37,17 @@ MANIFEST = Manifest(
     #: yet resolved) or URLs nothing is listening on owes this stage nothing, so a
     #: converged run re-scans only when the address set actually grew.
     repeat_on=("ip",),
+    #: The scan runs out of the stage's all-in-one image.  Without it the stage
+    #: emits an empty ports artifact that is indistinguishable from "nothing open",
+    #: so this is a *requirement*, not a preference.
+    requires=("docker:port_service_host_image",),
 )
 
 
 class PortsPipeline(BasePipeline):
     def run(self, stage: str, context: RunContext) -> dict[str, Any]:
-        from . import pipeline as psh
+        from .pipeline import run_port_service_host_stage
 
-        run_pipeline = getattr(psh, "run_pipeline", None)
-        if run_pipeline is None:
-            return {
-                "ok": False,
-                "error": "pipeline.py exposes no run_pipeline()",
-                "counts": {},
-            }
         # A program run's declared CIDR/IP file (S4): the runner writes it beside
         # the run's artifacts; the stage merges it with its own scope settings,
         # so an operator's PSH_SCOPE_FILE still applies alongside the program's.
@@ -58,7 +55,21 @@ class PortsPipeline(BasePipeline):
         program_scope_file = (context.program or {}).get("scope_file")
         if program_scope_file:
             scope_files = (str(program_scope_file),)
-        summary = run_pipeline(target=context.target, scope_files=scope_files)
+
+        # Run-scoped artifacts, and the seed records read from *this run's* names
+        # stage rather than whatever the fixed folder last held.
+        scoped: dict[str, Any] = {}
+        base = context.artifact_base("port_service_host")
+        if base is not None:
+            scoped["output_dir"] = base / "output"
+        names = context.artifact_base("subdomain_domain_wildcards")
+        if names is not None:
+            records = names / "active" / "output" / "records.jsonl"
+            if records.is_file():
+                scoped["records_file"] = records
+        summary = run_port_service_host_stage(
+            target=context.target, scope_files=scope_files, **scoped
+        )
         return {
             "ok": bool(getattr(summary, "ok", True)),
             "counts": dict(getattr(summary, "counts", {}) or {}),

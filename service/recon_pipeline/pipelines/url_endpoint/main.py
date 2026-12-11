@@ -52,12 +52,15 @@ from service.recon_pipeline.platform.common.normalize import canonicalize_host
 from .extract import extract
 from .passive import pipeline as passive_mod
 from .passive.pipeline import URLS_FILE, run_passive_stage
+from .prefilter import HostEligibility, from_validations
 from .settings import (
     DEFAULT_SOURCE_TIMEOUT,
     FORMS_ENABLED,
     FORMS_MAX_PAGES,
+    FORMS_MAX_PER_HOST,
     JSCRAWL_ENABLED,
     JSCRAWL_MAX_BUNDLES,
+    JSCRAWL_MAX_PER_HOST,
     OUTPUT_DIR,
     PASSIVE_OUTPUT_DIR,
     VALIDATE_ENABLED,
@@ -82,7 +85,11 @@ JAVASCRIPT_FILE = "javascript.txt"
 JSCRAWL_FILE = "js_endpoints.jsonl"
 JSCRAWL_ENDPOINTS_FILE = "js_endpoints.txt"
 JSCRAWL_REPORT_FILE = "jscrawl_report.json"
+#: One row per attempted-and-failed bundle/page fetch.  A count in a summary says
+#: "something went wrong"; the row says which URL and why.
+JSCRAWL_FAILURES_FILE = "js_failures.jsonl"
 FORMS_REPORT_FILE = "forms_report.json"
+FORMS_FAILURES_FILE = "form_failures.jsonl"
 SOURCE_MAPS_FILE = "source_maps.txt"
 INTERESTING_FILE = "interesting.txt"
 HOSTS_FILE = "hosts.txt"
@@ -227,12 +234,18 @@ def run_jscrawl_stage(
     if fetcher is None:
         fetcher = _default_js_fetcher()
 
+    eligibility = _fetch_eligibility(output_dir)
+    failures: list[dict[str, object]] = []
     findings, counts = crawl(
         [line.strip() for line in bundle_urls if line.strip()],
         fetcher=fetcher,
         scope=scope,
         max_bundles=budget,
+        eligible=eligibility.as_callable(),
+        max_per_host=JSCRAWL_MAX_PER_HOST,
+        failures_out=failures,
     )
+    write_jsonl(output_dir / JSCRAWL_FAILURES_FILE, failures)
 
     records = [finding.to_dict() for finding in findings]
     write_jsonl(output_dir / JSCRAWL_FILE, records)
@@ -257,10 +270,16 @@ def run_jscrawl_stage(
         "ok": True,
         "enabled": True,
         "seconds": round(time.monotonic() - started, 2),
-        "counts": {**counts, "js_parameter_rows_merged": merged},
+        "counts": {
+            **counts,
+            "js_parameter_rows_merged": merged,
+            "js_failure_rows": len(failures),
+        },
+        "prefilter": eligibility.source,
         "outputs": {
             "js_endpoints": (output_dir / JSCRAWL_FILE).as_posix(),
             "js_endpoints_txt": (output_dir / JSCRAWL_ENDPOINTS_FILE).as_posix(),
+            "js_failures": (output_dir / JSCRAWL_FAILURES_FILE).as_posix(),
             "jscrawl_report": (output_dir / JSCRAWL_REPORT_FILE).as_posix(),
             "parameters_jsonl": parameters_path.as_posix(),
         },
@@ -340,9 +359,18 @@ def run_forms_stage(
     if fetcher is None:
         fetcher = _default_js_fetcher()
 
+    eligibility = _fetch_eligibility(output_dir)
+    failures: list[dict[str, object]] = []
     rows, counts = crawl(
-        sorted(page_urls), fetcher=fetcher, scope=scope, max_pages=budget
+        sorted(page_urls),
+        fetcher=fetcher,
+        scope=scope,
+        max_pages=budget,
+        eligible=eligibility.as_callable(),
+        max_per_host=FORMS_MAX_PER_HOST,
+        failures_out=failures,
     )
+    write_jsonl(output_dir / FORMS_FAILURES_FILE, failures)
     parameters_path = output_dir / PARAMETERS_JSONL_FILE
     merged = _merge_parameter_rows(parameters_path, rows)
 
@@ -355,14 +383,27 @@ def run_forms_stage(
             **counts,
             "form_max_pages": budget if max_pages is not None else DEFAULT_MAX,
             "form_rows_merged": merged,
+            "form_failure_rows": len(failures),
         },
+        "prefilter": eligibility.source,
         "outputs": {
             "forms_report": report_path.as_posix(),
+            "form_failures": (output_dir / FORMS_FAILURES_FILE).as_posix(),
             "parameters_jsonl": parameters_path.as_posix(),
         },
     }
     _write_json(report_path, report)
     return report
+
+
+def _fetch_eligibility(output_dir: Path) -> HostEligibility:
+    """Hosts the fetch stages may target, read from our own validation artifact.
+
+    No artifact means no filter (and the report says so): the crawlers then behave
+    exactly as they did before, rather than inheriting a filter with no evidence
+    behind it.
+    """
+    return from_validations(_read_jsonl(output_dir / VALIDATIONS_FILE))
 
 
 def _read_jsonl(path: Path) -> list[dict[str, object]]:

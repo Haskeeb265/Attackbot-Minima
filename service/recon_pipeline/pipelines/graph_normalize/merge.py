@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ipaddress
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
@@ -59,6 +60,7 @@ SOURCE_LABEL = {
     # cloud pipeline
     "buckets": "cloud_resource:probe",
     "dangling": "cloud_resource:dangling",
+    "cloud_verdicts": "cloud_resource:verdicts",
 }
 
 #: URL roles: which derived artifact a URL appeared in, and what that means.
@@ -117,6 +119,10 @@ class MergeResult:
     foreign_edges_dropped: dict[str, int] = field(default_factory=dict)
     #: Parameter nodes left with no edge at all once the foreign URLs went.
     orphaned_parameters_dropped: int = 0
+    #: Cloud probe rows read, and how many of them established absence.  Absence
+    #: is an answer, not an asset: those rows are counted and create no node.
+    cloud_verdicts: int = 0
+    cloud_absent: int = 0
 
 
 def build_model(
@@ -789,7 +795,12 @@ def _merge_urls(
             )
 
     _merge_url_validations(
-        result, source, max_nodes=max_nodes, max_edges=max_edges, max_evidence=max_evidence
+        result,
+        source,
+        max_nodes=max_nodes,
+        max_edges=max_edges,
+        max_evidence=max_evidence,
+        fresh_after=str(source.meta.get("validation_run_started_at", "")),
     )
     _merge_parameter_observations(
         result, source, max_nodes=max_nodes, max_edges=max_edges, max_evidence=max_evidence
@@ -829,6 +840,28 @@ def _merge_urls(
     _mark_roles(result, roles)
 
 
+def _at_or_after(stamp: str, floor: str) -> bool:
+    """True when *stamp* is at or after *floor*; both ISO-8601, either tz form."""
+    if not stamp or not floor:
+        return False
+
+    def _parsed(value: str):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+
+    left, right = _parsed(stamp), _parsed(floor)
+    if left is None or right is None:
+        # Same-format strings sort correctly; a malformed stamp is not fresh.
+        return stamp >= floor
+    if left.tzinfo is None:
+        left = left.replace(tzinfo=timezone.utc)
+    if right.tzinfo is None:
+        right = right.replace(tzinfo=timezone.utc)
+    return left >= right
+
+
 def _merge_url_validations(
     result: MergeResult,
     source: SourceFacts,
@@ -836,6 +869,7 @@ def _merge_url_validations(
     max_nodes: int | None,
     max_edges: int | None,
     max_evidence: int,
+    fresh_after: str = "",
 ) -> None:
     """Fold live validation records onto the URL nodes they measured.
 
@@ -864,6 +898,11 @@ def _merge_url_validations(
         # which is the exact confusion this whole stage exists to remove.
         alive = bool(row.get("alive"))
         serving = state in {"verified", "redirected"}
+        # "This run" is a fact we can prove or refuse, never a phrase we attach to
+        # a row of unknown age.  The floor comes from the producing stage's own
+        # report; no report means no fresh rows.
+        measured_at = str(row.get("validated_at", ""))
+        fresh = _at_or_after(measured_at, fresh_after)
         url_id = vocab.node_id(vocab.URL, url)
 
         model.add_node(
@@ -882,9 +921,10 @@ def _merge_url_validations(
                 "title": str(row.get("title", "")),
                 "server": str(row.get("server", "")),
                 "tech": _as_list(row.get("tech")),
-                "validated_at": str(row.get("validated_at", "")),
+                "validated_at": measured_at,
                 "validation_tool": str(row.get("validation_tool", "")),
                 "validation_source": "active",
+                "validation_fresh": fresh,
             },
             evidence=(
                 f"live validation ({row.get('validation_tool') or 'httpx'}): "
@@ -911,11 +951,17 @@ def _merge_url_validations(
         # that overwrites the first one: the archived URL *and* where it went are
         # both assets, and a later run validating the destination corroborates
         # this edge rather than replacing it.
+        # The destination was *not* measured: it is where a measured request
+        # landed.  Marking it with the validation provenance (as this did) is what
+        # let 355 redirect targets claim "live validation" without a row of their
+        # own; ``validation_via_redirect`` keeps the relationship without the
+        # measurement claim.
         model.add_node(
             vocab.URL,
             final_url,
             source=label,
-            trust=vocab.OBSERVED,
+            trust=vocab.DISCOVERED,
+            props={"validation_via_redirect": True},
             evidence=f"the final URL of {url} (redirect target)",
             max_nodes=max_nodes,
             max_evidence=max_evidence,
@@ -1016,6 +1062,10 @@ def _merge_parameter_observations(
                 "location": location,
                 "path": str(row.get("path", "")),
                 "kind": str(row.get("kind", "")),
+                # Advisory, straight from the URL pipeline: cache_buster /
+                # tracker / semantic.  Nothing is filtered here — the engine's
+                # seed gate decides what to use.
+                "classification": str(row.get("classification", "")),
             },
             evidence=f"{name} was observed on {url} ({location})",
             max_edges=max_edges,
@@ -1197,6 +1247,12 @@ def _merge_cloud(
     model = result.model
     label = SOURCE_LABEL["buckets"]
 
+    # Every probe verdict first (including the absences), so a bucket row and a
+    # verdict row for the same resource corroborate one node instead of racing.
+    _merge_cloud_verdicts(
+        result, source, max_nodes=max_nodes, max_edges=max_edges, max_evidence=max_evidence
+    )
+
     # One write per bucket: the *latest* probe's outcome is the node's state
     # (that is what ``last_seen`` semantics mean), and the rows for one bucket
     # are folded before any write so a later probe never dies as a property
@@ -1315,6 +1371,108 @@ def _merge_cloud(
                 trust=vocab.OBSERVED,
                 props={"outcome": "dangling", "code": str(row.get("code", ""))},
                 evidence="CNAME-claimed resource the provider reports as absent",
+                max_edges=max_edges,
+                max_evidence=max_evidence,
+                at=at,
+            )
+
+
+#: Probe states that settle a candidate's existence in the negative.  They are a
+#: real answer (we asked, the name does not resolve), and creating a node for one
+#: would put a non-existent asset in the model.
+_CLOUD_ABSENT_STATES = frozenset(
+    {"nxdomain_absent", "not_found", "absent", "dangling", "unavailable", ""}
+)
+
+
+def _merge_cloud_verdicts(
+    result: MergeResult,
+    source: SourceFacts,
+    *,
+    max_nodes: int | None,
+    max_edges: int | None,
+    max_evidence: int,
+) -> None:
+    """Fold every cloud probe verdict in, with the class of evidence it carries.
+
+    A verdict row is a *probe result*, not a discovery: the name it probes may
+    have come from a CNAME the target's DNS actually names, or from a naming
+    pattern we guessed.  ``evidence_class`` and ``origins`` are copied onto the
+    node so a consumer can tell those apart, and a derived candidate is scored as
+    the guess it is rather than as a measured asset.
+
+    Absence is counted and writes no node.  A model is a list of assets; adding
+    ``qbsco.blob.core.windows.net`` because we *ruled it out* would be a lie with
+    good intentions.
+    """
+    model = result.model
+    label = SOURCE_LABEL["cloud_verdicts"]
+    for row in source.streams.get("cloud_verdicts", []):
+        result.cloud_verdicts += 1
+        name = str(row.get("name", "")).strip().lower()
+        provider = str(row.get("provider", "")).strip().lower()
+        state = str(row.get("state", "")).strip()
+        claimants = [
+            host
+            for host in (norm.domain_identity(str(item)) for item in _as_list(row.get("claimants")))
+            if host
+        ]
+        if not name or not provider:
+            continue
+        if state in _CLOUD_ABSENT_STATES:
+            result.cloud_absent += 1
+            if not claimants:
+                # A derived name that does not resolve is not an asset.  Only a
+                # claimant the target's own DNS named makes the *reference* worth
+                # stating — and then the node exists because of the claim, not
+                # because the bucket does.
+                continue
+        origins = _strings(_as_list(row.get("origins")))
+        evidence_class = str(row.get("evidence_class", "")) or "derived"
+        at = str(row.get("probed_at", ""))
+        identity = norm.cloud_identity(provider, name)
+        cloud_id = vocab.node_id(vocab.CLOUD, identity)
+        model.add_node(
+            vocab.CLOUD,
+            identity,
+            source=label,
+            # Only a claimant the target's own DNS named lifts this above a
+            # naming guess; the probe alone proves the bucket exists.
+            trust=vocab.OBSERVED if "cname" in origins else vocab.DISCOVERED,
+            props={
+                "provider": provider,
+                "bucket": name,
+                "outcome": _CLOUD_OUTCOME.get(state, state),
+                "probe_url": str(row.get("probe_url", "")),
+                "http_status": row.get("http_status"),
+                "evidence_class": evidence_class,
+                "origins": origins,
+                "probed_at": at,
+            },
+            evidence=f"cloud probe ({evidence_class}): {state}",
+            max_nodes=max_nodes,
+            max_evidence=max_evidence,
+            at=at,
+        )
+        for host in claimants:
+            model.add_node(
+                vocab.DOMAIN,
+                host,
+                source=label,
+                trust=vocab.OBSERVED,
+                evidence="this host's DNS names a cloud resource",
+                max_nodes=max_nodes,
+                max_evidence=max_evidence,
+                at=at,
+            )
+            model.add_edge(
+                vocab.CNAME_POINTS_TO,
+                vocab.node_id(vocab.DOMAIN, host),
+                cloud_id,
+                source=label,
+                trust=vocab.OBSERVED,
+                props={"chain": [], "status": row.get("http_status")},
+                evidence="CNAME-claimed cloud resource (probe verdict)",
                 max_edges=max_edges,
                 max_evidence=max_evidence,
                 at=at,

@@ -89,6 +89,10 @@ PSH_MODULE = "service.recon_pipeline.pipelines.port_service_host.pipeline"
 URL_MODULE = "service.recon_pipeline.pipelines.url_endpoint.main"
 ASN_MODULE = "service.recon_pipeline.pipelines.asn_cidr.main"
 CLOUD_MODULE = "service.recon_pipeline.pipelines.cloud_resource.main"
+#: The handoff stage.  This orchestrator used to stop after the five collectors,
+#: so its run never produced a graph — the one artifact the vulnerability engine
+#: reads.  It now runs last, in both the one-round and converged paths.
+GRAPH_MODULE = "service.recon_pipeline.pipelines.graph_normalize.main"
 
 SDW_DIR = ROOT / "service/recon_pipeline/pipelines/subdomain_domain_wildcards"
 PSH_DIR = ROOT / "service/recon_pipeline/pipelines/port_service_host"
@@ -732,7 +736,7 @@ def _convergence_section(payload: dict | None) -> str:
 def assemble(apex: str, *, ran_subdomain: bool, ran_ports: bool, ran_url: bool,
              ran_asn: bool, ran_cloud: bool,
              sub_log: Path, port_log: Path, url_log: Path, asn_log: Path,
-             cloud_log: Path,
+             cloud_log: Path, graph_log: Path | None = None,
              convergence: dict | None = None,
              sdw_before: dict[str, float] | None = None,
              psh_before: dict[str, float] | None = None,
@@ -897,6 +901,8 @@ def assemble(apex: str, *, ran_subdomain: bool, ran_ports: bool, ran_url: bool,
         parts.append(_fence(asn_log, asn_log.name, stale=False))
     if ran_cloud:
         parts.append(_fence(cloud_log, cloud_log.name, stale=False))
+    if graph_log is not None and graph_log.is_file():
+        parts.append(_fence(graph_log, graph_log.name, stale=False))
 
     report_path = ROOT / f"RECON_{apex}_OUTPUT.md"
     report_path.write_text("".join(parts), encoding="utf-8", newline="\n")
@@ -983,6 +989,8 @@ def _engage(
             command.append("-v")
         first_round_jobs.append(("cloud", command, cloud_log))
 
+    child_env = {**os.environ, **extra_env} if extra_env else None
+
     convergence: dict = {}
     if args.until_converged:
         from service.recon_pipeline.platform.convergence import StopPolicy
@@ -1006,15 +1014,23 @@ def _engage(
         # child out with no PATH (external tools unspawnable) and no PYTHONPATH
         # (imports that live outside the interpreter's default site resolve to
         # ModuleNotFoundError). Merge over os.environ, like the converged path does.
-        child_env = {**os.environ, **extra_env} if extra_env else None
         for _label, command, log_path in first_round_jobs:
             exit_codes.append(_run_streamed(command, log_path, env=child_env))
+
+    # The handoff: one graph, built from the artifacts this engagement just wrote.
+    # Last by construction, so it never reads a half-written sibling.
+    graph_log = ROOT / f"recon_{apex}_graph_{stamp}.log"
+    graph_command = [sys.executable, "-u", "-m", GRAPH_MODULE, "-t", apex]
+    if args.verbose:
+        graph_command.append("-v")
+    exit_codes.append(_run_streamed(graph_command, graph_log, env=child_env))
 
     report_path = assemble(
         apex, ran_subdomain=ran_subdomain, ran_ports=ran_ports, ran_url=ran_url,
         ran_asn=ran_asn, ran_cloud=ran_cloud,
         sub_log=sub_log, port_log=port_log, url_log=url_log, asn_log=asn_log,
         cloud_log=cloud_log,
+        graph_log=graph_log,
         convergence=convergence,
         sdw_before=sdw_before, psh_before=psh_before, url_before=url_before,
         asn_before=asn_before, cloud_before=cloud_before,

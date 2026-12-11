@@ -29,8 +29,10 @@ Environment overrides
 ``URL_VALIDATE_MAX_URLS``                  candidates validated per run (200)
 ``URL_VALIDATE_MAX_PER_HOST``             candidates validated per host (25)
 ``URL_VALIDATE_TTL``                       reuse window for a measurement, s (86400)
+``URL_VALIDATE_BACKEND``                   docker | native | auto (auto)
 ``URL_FORMS``                              run the form-parameter stage (on)
 ``URL_FORMS_MAX_PAGES``                    pages fetched for forms per run (40)
+``URL_FORMS_PER_HOST``                     pages fetched from one host (6)
 ``URL_VALIDATE_RATE_LIMIT``                requests/second handed to httpx (5)
 ``URL_VALIDATE_THREADS``                   concurrent httpx workers (10)
 ``URL_HTTPX_IMAGE``                        image carrying httpx (port_service_host_image)
@@ -150,6 +152,12 @@ VALIDATE_MAX_PER_HOST = env_int("URL_VALIDATE_MAX_PER_HOST", 25)
 #: idempotency.  ``0`` forces a full re-check.
 VALIDATE_TTL = env_int("URL_VALIDATE_TTL", 86_400)
 
+#: Which validator measures: ``docker`` (httpx in the ports image), ``native``
+#: (this package's Python transport) or ``auto`` (Docker when the image is really
+#: there, native otherwise).  ``auto`` never silently measures nothing -- it either
+#: measures or fails loudly, and the artifact names the backend that ran.
+VALIDATE_BACKEND = (os.getenv("URL_VALIDATE_BACKEND", "auto").strip().lower() or "auto")
+
 #: Requests per second and worker count handed to httpx.  Deliberately lower
 #: than the ports stage's probe: these requests go to the target's own hosts.
 VALIDATE_RATE_LIMIT = env_int("URL_VALIDATE_RATE_LIMIT", 5)
@@ -173,6 +181,10 @@ JSCRAWL_ENABLED = env_flag("URL_JSCRAWL", True)
 #: This is the stage that turns the harvest's "where the JavaScript is" into
 #: "what the JavaScript says" — the one remaining recall lever after convergence.
 JSCRAWL_MAX_BUNDLES = env_int("URL_JSCRAWL_MAX_BUNDLES", 120)
+
+#: Bundles fetched from any one host.  Without this, a single CDN host holding 120
+#: script tags consumes the whole budget and the rest of the target is never read.
+JSCRAWL_MAX_PER_HOST = env_int("URL_JSCRAWL_PER_HOST", 8)
 HTTPX_IMAGE = os.getenv("URL_HTTPX_IMAGE", "port_service_host_image").strip() or "port_service_host_image"
 
 
@@ -188,3 +200,7 @@ FORMS_ENABLED = env_flag("URL_FORMS", True)
 #: applied, and the pages the cap excludes are counted, so a bounded run and a
 #: broken one stay distinguishable.
 FORMS_MAX_PAGES = env_int("URL_FORMS_MAX_PAGES", 40)
+
+#: Pages fetched from any one host, for the same reason as the bundle cap: a
+#: large site's pagination must not crowd every other host out of the budget.
+FORMS_MAX_PER_HOST = env_int("URL_FORMS_PER_HOST", 6)

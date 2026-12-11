@@ -119,6 +119,10 @@ def run_pipeline(
     *,
     stages: Sequence[str] = ALL_STAGES,
     output_dir: Path | str = OUTPUT_DIR,
+    #: Per-stage artifact directories (``{"active": …}``).  The platform passes
+    #: the run's own root so a second run cannot overwrite the first; a direct
+    #: invocation omits it and every stage keeps its fixed ``<stage>/output``.
+    stage_dirs: dict[str, Path | str] | None = None,
     timeout: float = DEFAULT_SOURCE_TIMEOUT,
     engine: str = DEFAULT_ENGINE,
     wordlist_files: Iterable[Path | str] = (),
@@ -193,9 +197,14 @@ def run_pipeline(
             )
             continue
         stage_started = time.monotonic()
+        # A stage's output directory is the run's when the platform supplied one,
+        # and its own fixed folder otherwise.
+        stage_kwargs = dict(stage_options)
+        if stage_dirs and stage in stage_dirs:
+            stage_kwargs.setdefault("output_dir", stage_dirs[stage])
         try:
             if stage == "passive":
-                report = run_passive_stage(apex, timeout=timeout, **stage_options)
+                report = run_passive_stage(apex, timeout=timeout, **stage_kwargs)
             elif stage == "active":
                 report = run_active_stage(
                     apex,
@@ -208,7 +217,7 @@ def run_pipeline(
                     wordlist_files=wordlist_files,
                     resolvers=resolvers,
                     trusted_resolvers=trusted_resolvers,
-                    **stage_options,
+                    **stage_kwargs,
                 )
             else:
                 report = run_permutation_stage(
@@ -218,7 +227,7 @@ def run_pipeline(
                     resolvers=resolvers,
                     trusted_resolvers=trusted_resolvers,
                     **({"max_candidates": max_candidates} if max_candidates else {}),
-                    **stage_options,
+                    **stage_kwargs,
                 )
         except Exception as exc:  # one stage must not take the pipeline down
             log.error("%s stage failed: %s: %s", stage, type(exc).__name__, exc)

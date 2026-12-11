@@ -105,6 +105,15 @@ class Manifest:
     #: new asset" — the conservative default, since a pipeline that declares no
     #: repeat stages is never gated and one that does usually knows what it wants.
     repeat_on: tuple[str, ...] = ()
+    #: Environment capabilities **without which this pipeline cannot produce its
+    #: artifacts** (``docker``, ``docker:<image>``).  The runner's preflight
+    #: (:mod:`.preflight`) resolves them before stage 1 and refuses to start a run
+    #: that would otherwise emit an empty artifact indistinguishable from "there
+    #: is nothing there".  Empty means nothing beyond the Python environment.
+    requires: tuple[str, ...] = ()
+    #: Capabilities whose absence **removes depth, not function** — the pipeline
+    #: still produces measured artifacts, and the report names the degradation.
+    optional: tuple[str, ...] = ()
 
     def stage_names(self) -> tuple[str, ...]:
         return tuple(stage.name for stage in self.stages)
@@ -166,11 +175,32 @@ class RunContext:
     options: dict[str, str] = field(default_factory=dict)
     #: Pipeline outputs go here (the runner owns the directory layout).
     output_dir: Any = None
+    #: The run-scoped artifact root: ``<run-dir>/artifacts/``.  A pipeline that
+    #: honours it writes ``<root>/<pipeline>/output/...`` so two runs of the same
+    #: target cannot overwrite each other.  ``None`` outside a platform run (a
+    #: direct module invocation or a unit test), where the fixed pipeline folder
+    #: remains the default.
+    artifacts_dir: Any = None
     #: The program block (S4): what the scraper's program declared and how it
     #: was applied to this run's scope engine — handle, declared counts,
     #: refusals, and the scope file the port stage reads. ``None`` for a
     #: classic single-target run (the ``-t``/``TARGET`` path, unchanged).
     program: dict | None = None
+
+    def artifact_base(self, pipeline: str) -> "Path | None":
+        """This run's directory for *pipeline*, or None when unscoped."""
+        if not self.artifacts_dir:
+            return None
+        from pathlib import Path
+
+        return Path(self.artifacts_dir) / pipeline
+
+    def artifact_output(self, pipeline: str, *parts: str) -> "Path | None":
+        """``<root>/<pipeline>/<parts…>`` (normally ``output``), or None."""
+        base = self.artifact_base(pipeline)
+        if base is None:
+            return None
+        return base.joinpath(*parts) if parts else base
 
     def log(self) -> Any:
         """The platform's structured logger (colorlog-backed)."""

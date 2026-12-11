@@ -27,11 +27,14 @@ import logging
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import json
+import subprocess
 from pathlib import Path
 
 import shared.colorlog as colorlog
 
 from . import observability
+from . import preflight as preflight_mod
 from .common.io import write_json
 from .contract import RunContext
 from .convergence import ConvergenceDriver, Ledger, Round, StopPolicy, token_kind
@@ -45,9 +48,59 @@ log = logging.getLogger("platform.runner")
 
 RUNS_DIRNAME = "runs"
 SUMMARY_FILE = "summary.json"
+#: Run-scoped artifact root, relative to the run directory.  Two consecutive runs
+#: of one target write into two different run directories, so neither can
+#: overwrite the other's validation/parameter/graph artifacts.
+ARTIFACTS_DIRNAME = "artifacts"
+MANIFEST_FILE = "manifest.json"
+BASELINE_FILE = "baseline.json"
+#: Pointer to the newest run for a target (a plain file, not a symlink: a symlink
+#: is not portable across the Windows/CI checkouts this runs on).
+LATEST_FILE = "latest.json"
+#: The handoff receipt: where the graph is, what it contains, and the exact call
+#: that consumes it.  A run is not done because the stages exited 0; it is done
+#: when the next system can take over without guessing a path.
+HANDOFF_FILE = "handoff.json"
 #: The convergence loop's two artifacts, written inside the run directory.
 CONVERGENCE_FILE = "convergence.json"
 LEDGER_FILE = "frontier_ledger.jsonl"
+
+
+def _git_revision() -> str:
+    """The checked-out revision, or ``""`` outside a git checkout."""
+    try:
+        probe = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):  # pragma: no cover - no git
+        return ""
+    return probe.stdout.strip() if probe.returncode == 0 else ""
+
+
+def _write_json_file(path: Path, payload: dict) -> None:
+    """Write a small JSON document atomically; a failure is logged, not raised."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(
+            json.dumps(payload, indent=2, sort_keys=False, default=str),
+            encoding="utf-8",
+            newline="\n",
+        )
+        tmp.replace(path)
+    except OSError as exc:  # pragma: no cover - disk-full/permissions
+        log.warning("could not write %s: %s", path, exc)
+
+
+def _read_json_file(path: Path) -> dict:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 @dataclass
@@ -58,6 +111,9 @@ class StageOutcome:
     seconds: float
     report: dict = field(default_factory=dict)
     error: str = ""
+    #: Set when the pipeline never ran — a degraded run (missing capability) or
+    #: an operator's exclusion.  A skip is reported, never silent.
+    skipped: str = ""
 
     def to_dict(self) -> dict:
         payload = {
@@ -66,6 +122,7 @@ class StageOutcome:
             "ok": self.ok,
             "seconds": round(self.seconds, 2),
             **({"error": self.error} if self.error else {}),
+            **({"skipped": self.skipped} if self.skipped else {}),
         }
         if self.report:
             counts = self.report.get("counts")
@@ -95,6 +152,10 @@ class RunResult:
     #: The convergence report (rounds, verdict, ledger) — empty for a one-round
     #: run, which is what a run without ``StopPolicy`` still is.
     convergence: dict = field(default_factory=dict)
+    #: Capability readiness measured before stage 1 (see :mod:`.preflight`).
+    preflight: dict = field(default_factory=dict)
+    #: The handoff receipt (graph path, counts, consumption call).
+    handoff: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -193,6 +254,7 @@ class Runner:
             env_prefix=env_prefix,
             options=dict(options or {}),
             output_dir=output_dir,
+            artifacts_dir=(Path(output_dir) / ARTIFACTS_DIRNAME if output_dir else None),
             program=program_block,
         )
         return context, services
@@ -210,6 +272,7 @@ class Runner:
         options: dict[str, str] | None = None,
         convergence: StopPolicy | None = None,
         program_scope: "ProgramScope | None" = None,
+        allow_degraded: bool = False,
     ) -> RunResult:
         """Run the selected pipelines (default: all discovered) against *target*.
 
@@ -226,17 +289,61 @@ class Runner:
         selected = pipelines or self._registry.names()
         ordered = self._registry.ordered(selected)
 
+        # Capabilities first: a pipeline that cannot work must not produce an
+        # empty artifact that reads like a finding.  Blocking is the default; the
+        # operator opts into a partial run with ``allow_degraded``, which is
+        # recorded in the summary and in each skipped pipeline's outcome.
+        readiness = preflight_mod.check(
+            [registration.manifest for registration in ordered],
+            degraded_allowed=allow_degraded,
+        )
+        if readiness.blocked and not allow_degraded:
+            raise preflight_mod.CapabilityError(readiness)
+        skipped_pipelines = [
+            registration
+            for registration in ordered
+            if registration.name in readiness.blocked
+        ]
+        if skipped_pipelines:
+            ordered = [
+                registration
+                for registration in ordered
+                if registration.name not in readiness.blocked
+            ]
+
         stamp = started_wall.strftime("%Y%m%d_%H%M%S")
         runs_root = (self._output_root or Path.cwd() / "output") / RUNS_DIRNAME
-        run_dir = runs_root / target / stamp
+        # The stamp has second resolution, and two runs *can* start in one second
+        # (a re-run right after an abort, a program looping over engagements).
+        # Reusing the directory would let the second run overwrite the first's
+        # artifacts, which is exactly what the run namespace exists to prevent.
+        candidate = runs_root / target / stamp
+        suffix = 2
+        while candidate.exists():
+            candidate = runs_root / target / f"{stamp}_{suffix}"
+            suffix += 1
+        run_dir = candidate
         run_dir.mkdir(parents=True, exist_ok=True)
         self._runs_root = runs_root
 
         result = RunResult(
             target=target,
             started_at=started_wall.isoformat(timespec="seconds"),
-            pipelines_run=list(selected),
+            pipelines_run=[registration.name for registration in ordered],
+            preflight=readiness.to_dict(),
         )
+        for registration in skipped_pipelines:
+            result.outcomes.append(
+                StageOutcome(
+                    pipeline=registration.name,
+                    stage="",
+                    ok=True,
+                    seconds=0.0,
+                    skipped=readiness.pipelines[
+                        registration.name
+                    ].skip_reason(),
+                )
+            )
 
         context, services = self.build_context(
             target, output_dir=run_dir, options=options, program_scope=program_scope
@@ -244,13 +351,14 @@ class Runner:
         scope_engine, cache, queue, enricher, graph, dispatcher = services
 
         if convergence is None:
-            result.outcomes = self._run_round(
+            result.outcomes += self._run_round(
                 ordered, self._stage_map(ordered, stages), context, run_dir
             )
         else:
-            result.outcomes, result.convergence = self._run_converged(
+            ran, result.convergence = self._run_converged(
                 ordered, stages, context, run_dir, dispatcher, convergence, target
             )
+            result.outcomes += ran
         result.ok = all(outcome.ok for outcome in result.outcomes)
 
         result.seconds = time.monotonic() - started
@@ -262,6 +370,9 @@ class Runner:
             )
         )
         result.summary = self._summarise(result, dispatcher, queue, cache, graph, enricher)
+        result.summary["preflight"] = result.preflight
+        result.handoff = self._handoff(result)
+        result.summary["handoff"] = result.handoff
         if context.program:
             result.summary["program"] = dict(context.program)
         result.run_dir = run_dir
@@ -547,9 +658,158 @@ class Runner:
             summary["convergence"] = result.convergence
         return summary
 
-    def _write_reports(self, result: RunResult) -> None:
-        import json
+    def _manifest(self, result: RunResult) -> dict:
+        """The run's identity document: what ran, where its artifacts are, from
+        which revision, with which capabilities."""
+        artifacts = result.run_dir / ARTIFACTS_DIRNAME if result.run_dir else None
+        pipelines: dict[str, dict] = {}
+        for name in result.pipelines_run:
+            base = (artifacts / name) if artifacts is not None else None
+            files = (
+                sum(1 for path in base.rglob("*") if path.is_file())
+                if base is not None and base.is_dir()
+                else 0
+            )
+            pipelines[name] = {
+                "artifact_root": base.as_posix() if base else "",
+                "files": files,
+                # A pipeline that writes to its fixed folder is *named* here rather
+                # than silently left out: the run is not fully self-contained, and
+                # the manifest is where a consumer finds that out.
+                "scoped": bool(files),
+            }
+        return {
+            "target": result.target,
+            "started_at": result.started_at,
+            "finished_at": result.finished_at,
+            "seconds": round(result.seconds, 2),
+            "ok": result.ok,
+            "git_revision": _git_revision(),
+            "output_base": artifacts.as_posix() if artifacts else "",
+            "pipelines": pipelines,
+            "stages": [outcome.to_dict() for outcome in result.outcomes],
+            "degradations": result.degradations,
+            "preflight": result.preflight,
+            **({"program": result.summary["program"]} if result.summary.get("program") else {}),
+        }
 
+    def _handoff(self, result: RunResult) -> dict:
+        """Path, counts and consumption call for the graph this run produced."""
+        graph_state = ""
+        for outcome in result.outcomes:
+            payload = outcome.report if isinstance(outcome.report, dict) else {}
+            outputs = payload.get("outputs")
+            if isinstance(outputs, dict) and outputs.get("graph_state"):
+                graph_state = str(outputs["graph_state"])
+        if not graph_state and result.run_dir is not None:
+            candidate = (
+                result.run_dir
+                / ARTIFACTS_DIRNAME
+                / "graph_normalize"
+                / "output"
+                / "graph_state.json"
+            )
+            if candidate.is_file():
+                graph_state = str(candidate)
+        path = Path(graph_state) if graph_state else None
+        ready = bool(path is not None and path.is_file())
+        counts: dict = {}
+        if path is not None:
+            report = _read_json_file(path.parent / "report.json")
+            payload = report.get("counts") if isinstance(report, dict) else None
+            if isinstance(payload, dict):
+                counts = {
+                    key: payload[key]
+                    for key in (
+                        "nodes",
+                        "edges",
+                        "urls_in_scope",
+                        "parameters_with_provenance",
+                        "url_validations",
+                        "cloud_verdicts",
+                    )
+                    if key in payload
+                }
+        return {
+            "ready": ready,
+            "graph_state": str(path.resolve()) if path is not None else "",
+            "run": result.run_dir.name if result.run_dir else "",
+            "target": result.target,
+            "counts": counts,
+            "next": {
+                "reader": "service.recon_pipeline.platform.graph.reader.JsonFileBackend",
+                "seed": "service.vuln_engine.seed.from_graph.derive_surfaces",
+                "python": (
+                    "from service.recon_pipeline.platform.graph.reader import JsonFileBackend\n"
+                    "from service.vuln_engine.seed.from_graph import derive_surfaces\n"
+                    f'backend = JsonFileBackend(r"{path.resolve()}")\n' if path is not None else ""
+                ).rstrip(),
+            },
+            **({"missing": "the run produced no graph_state.json"} if not ready else {}),
+        }
+
+    def _baseline(self, result: RunResult) -> dict:
+        """Headline counts, for comparing a re-run against this one."""
+        headline: dict[str, object] = {}
+        artifacts = result.run_dir / ARTIFACTS_DIRNAME if result.run_dir else None
+        report_path = (
+            artifacts / "graph_normalize" / "output" / "report.json"
+            if artifacts is not None
+            else None
+        )
+        report = _read_json_file(report_path) if report_path is not None else {}
+        counts = report.get("counts") if isinstance(report, dict) else None
+        if isinstance(counts, dict):
+            headline = {
+                key: counts[key]
+                for key in (
+                    "nodes",
+                    "edges",
+                    "urls_in_scope",
+                    "parameters_with_provenance",
+                    "url_validations",
+                    "urls_live",
+                    "cloud_verdicts",
+                    "cloud_absent",
+                )
+                if key in counts
+            }
+        per_stage: dict[str, dict] = {}
+        for outcome in result.outcomes:
+            payload = outcome.report if isinstance(outcome.report, dict) else {}
+            stage_counts = payload.get("counts")
+            if isinstance(stage_counts, dict):
+                per_stage[f"{outcome.pipeline}:{outcome.stage}"] = {
+                    key: value
+                    for key, value in stage_counts.items()
+                    if isinstance(value, int)
+                }
+        return {
+            "target": result.target,
+            "captured_at": result.finished_at,
+            "headline": headline,
+            "stage_counts": per_stage,
+        }
+
+    def _write_latest(self, result: RunResult, manifest: dict) -> None:
+        """Point the target's ``latest.json`` at this run."""
+        if result.run_dir is None or self._runs_root is None:
+            return
+        target_root = result.run_dir.parent
+        _write_json_file(
+            target_root / LATEST_FILE,
+            {
+                "target": result.target,
+                "run": result.run_dir.name,
+                "path": result.run_dir.as_posix(),
+                "finished_at": result.finished_at,
+                "ok": result.ok,
+                "output_base": manifest.get("output_base", ""),
+                "git_revision": manifest.get("git_revision", ""),
+            },
+        )
+
+    def _write_reports(self, result: RunResult) -> None:
         if result.run_dir is None:
             return
         summary_path = result.run_dir / SUMMARY_FILE
@@ -561,6 +821,25 @@ class Runner:
             )
         except OSError as exc:
             log.warning("summary write failed: %s", exc)
+
+        # The run's own identity: what it ran, against what, from which revision,
+        # with which capabilities.  Written before the pointer so ``latest.json``
+        # never points at a directory that has no manifest.
+        manifest = self._manifest(result)
+        handoff = result.handoff or self._handoff(result)
+        manifest["handoff"] = {
+            key: handoff[key] for key in ("ready", "graph_state") if key in handoff
+        }
+        _write_json_file(result.run_dir / HANDOFF_FILE, handoff)
+        _write_json_file(result.run_dir / MANIFEST_FILE, manifest)
+        if handoff.get("ready"):
+            colorlog.log.success(f"handoff: {handoff['graph_state']}")
+        else:
+            colorlog.log.warn(
+                f"handoff: no graph_state.json was produced ({HANDOFF_FILE} says why)"
+            )
+        _write_json_file(result.run_dir / BASELINE_FILE, self._baseline(result))
+        self._write_latest(result, manifest)
 
         # Run registry (S14): one row per run, best-effort.
         record = observability.RunRecord(

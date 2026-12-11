@@ -99,6 +99,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-active-actions", type=int, default=None,
         help="cumulative active actions across all rounds (0 = unlimited)",
     )
+    run.add_argument(
+        "--allow-degraded", action="store_true", dest="allow_degraded",
+        help=(
+            "run the pipelines whose capabilities are ready and record the rest as "
+            "skipped instead of aborting; without it a missing image stops the run "
+            "before stage 1"
+        ),
+    )
 
     history = sub.add_parser("history", help="show recent runs")
     history.add_argument("-n", "--limit", type=int, default=10)
@@ -222,13 +230,17 @@ def _cmd_run(args) -> int:
 
     options = dict(option.split("=", 1) for option in args.options if "=" in option)
     runner = Runner(output_root=args.output_root)
-    result = runner.run(
+    result = _runner_run(
+        runner,
         target,
         pipelines=args.pipelines,
         stages=args.stages,
         options=options,
         convergence=_stop_policy(args) if args.converge else None,
+        allow_degraded=args.allow_degraded,
     )
+    if result is None:
+        return 2
 
     _print_run_summary(result)
     return 0 if result.ok else 1
@@ -285,14 +297,18 @@ def _cmd_run_operator(args) -> int:
     )
     options = dict(option.split("=", 1) for option in args.options if "=" in option)
     runner = Runner(output_root=args.output_root)
-    result = runner.run(
+    result = _runner_run(
+        runner,
         apex,
         pipelines=args.pipelines,
         stages=args.stages,
         options=options,
         convergence=_stop_policy(args) if args.converge else None,
         program_scope=engagement,
+        allow_degraded=args.allow_degraded,
     )
+    if result is None:
+        return 2
     _print_run_summary(result)
     return 0 if result.ok else 1
 
@@ -334,21 +350,44 @@ def _cmd_run_program(args) -> int:
     for apex in apexes:
         colorlog.log.info(f"— engagement: {apex} —")
         runner = Runner(output_root=args.output_root)
-        result = runner.run(
+        result = _runner_run(
+            runner,
             apex,
             pipelines=args.pipelines,
             stages=args.stages,
             options=options,
             convergence=stop_policy,
             program_scope=scope_for_apex(scope, apex),
+            allow_degraded=args.allow_degraded,
         )
+        if result is None:
+            worst = max(worst, 2)
+            continue
         _print_run_summary(result)
         worst = max(worst, 0 if result.ok else 1)
     return worst
 
 
+def _runner_run(runner, *args, **kwargs):
+    """``Runner.run`` with the preflight refusal turned into a printed error."""
+    from .platform.preflight import CapabilityError
+
+    try:
+        return runner.run(*args, **kwargs)
+    except CapabilityError as exc:
+        colorlog.log.failed(str(exc))
+        return None
+
+
 def _print_run_summary(result) -> None:
     print(json.dumps(result.summary, indent=2, sort_keys=True))
+    skipped = [
+        outcome
+        for outcome in getattr(result, "outcomes", [])
+        if getattr(outcome, "skipped", "")
+    ]
+    for outcome in skipped:
+        colorlog.log.warn(f"skipped {outcome.pipeline}: {outcome.skipped}")
     if result.convergence:
         verdict = result.convergence.get("verdict") or {}
         message = (

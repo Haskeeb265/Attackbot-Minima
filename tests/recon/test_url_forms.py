@@ -101,7 +101,17 @@ def test_a_value_attribute_is_never_recorded() -> None:
     assert "a.real.address@example.com" not in serialised
     assert "a-real-token" not in serialised
     assert "hello" not in serialised
-    assert set(rows[0]) == {"parameter", "url", "host", "location", "kind", "discovered_by"}
+    assert set(rows[0]) == {
+        "parameter",
+        "url",
+        "host",
+        "location",
+        "kind",
+        # Advisory label (cache_buster/tracker/semantic); it never carries a value.
+        "classification",
+        "discovered_by",
+    }
+    assert rows[0]["classification"] == "semantic"
 
 
 def test_a_relative_action_is_resolved_and_an_empty_action_is_the_page() -> None:
