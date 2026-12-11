@@ -122,8 +122,8 @@ Every recon stage has `settings.py` as its single source of paths and tunables:
 - **Assert on the contract**: what a stage writes, what it reports, and which
   abort paths it takes — not internal call order.
 - Integration tests that need real services are written as standalone scripts
-  (`tests/recon/test_repository.py`, the `tests/scraper/` scripts) and are run
-  explicitly.
+  (`tests/recon/test_graph_neo4j_backend.py`, the `tests/scraper/` scripts) and
+  are run explicitly.
 
 ## Evidence
 
@@ -134,5 +134,6 @@ Every recon stage has `settings.py` as its single source of paths and tunables:
   `.../permutation/generate.py` (the four registries)
 - `.../active/output/resolvers.txt` vs the curated seed files in `.../active/resolvers/`
   (validated pool vs. candidates)
-- `service/recon_pipeline/platform/graph/repository.py` (`_label_clause`, `TypeError`/`ValueError`)
+- `service/recon_pipeline/platform/graph/{neo4j_backend,program_graph,ingest}.py`
+  (identity merge, relationship whitelist, journaling sink)
 - `tests/recon/conftest.py` (fakes), `tests/recon/*` (hermetic suite)

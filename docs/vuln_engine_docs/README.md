@@ -86,10 +86,11 @@ Everything else is implementation; these are the design.
 | `llm/` | Junction modules (pure) + `runtime.py` + `wiring.py` (the Advisory) + `client.py` |
 | `registry.py` | Alphabetical folder discovery; strict mode refuses a manifest without postconditions |
 
-Eight techniques are registered today, confirmed by
+Ten techniques are registered today, confirmed by
 `TechniqueRegistry.discover()` with zero manifest problems:
 `command_injection`, `generic_differential`, `idor_differential`, `oob_fetch`,
-`sqli_blind_time`, `xss_dom`, `xss_reflected`, `xss_stored`.
+`sqli_blind_time`, `ssti`, `xss_dom`, `xss_reflected`, `xss_stored`,
+`xxe`.
 
 ---
 
@@ -127,8 +128,8 @@ whether it runs:
 `surfaces()` is the authority, and the two can legitimately differ: a loud
 technique refuses to spend its probe budget on a surface whose declared
 purpose is an ordinary search box. That was a deliberate Phase 2 decision
-(`phase2_checklist.md`), not an accident. **Three of the eight techniques
-gate differently from their manifest**, so the manifest alone will mislead you.
+(`phase2_checklist.md`), not an accident. **Some techniques gate differently from
+their manifest**, so the manifest alone will mislead you.
 
 | Technique | Class | Manifest `preconditions` | `surfaces()` gate | Confirmed by |
 | --- | --- | --- | --- | --- |
@@ -235,7 +236,7 @@ merge with the **operator's claim winning** on a `(url, param)` collision
 
 ### Measured: recon supplies 1 of 8 capability claims
 
-Run against the live `qbsco.net` graph (3 541 nodes / 2 806 edges):
+Run against the 2026-12-09 `qbsco.net` graph (4 908 nodes / 4 778 edges):
 
 ```
 graph CAN supply : ['public_param']
@@ -245,51 +246,46 @@ unreachable      : http_response_reflects_input · can_influence_remote_fetch ·
                    script_execution
 ```
 
-187 candidates, every one `public_param`. **So two of eight techniques can
-fire from the graph alone.** The rest need a claim recon does not yet collect,
-or an operator. `cross_account_readable` and `script_execution` are
-*postconditions* — what a technique establishes, not what it needs.
+75 surfaces came out of 45 parameterised candidates plus 30 TCP services, and
+every one is `public_param`. **So two of ten techniques can fire from the graph
+alone.** The rest need a claim recon does not yet collect, or an operator.
+`cross_account_readable` and `script_execution` are *postconditions* — what a
+technique establishes, not what it needs.
 
-### What recon must supply, in dependency order
+The bridge itself has improved since the first measurement: it now hard-filters
+`dead` evidence, skips `historical` unless the operator opts in, maps
+`observed_parameter.location` verbatim (so `body`/`path` can exist), reads
+services and cloud resources as well as URLs, and carries every derivable
+capability rather than only the strongest. What it still cannot do is *observe*
+the missing claims.
 
-1. **Evidence-state gating (correctness first).** `collect_candidates` filters
-   on `scope_state` only and ignores the `evidence_state` the model already
-   computes. On this graph: `historical` 2 067, `dead` 834,
-   `actively_verified` 612 — ~83% of candidates are Wayback history or
-   confirmed dead, handed over as live probe targets. *Needed:*
-   `actively_verified` as a hard filter, dropped counts in the report.
-2. **A scope lookup that binds.** `scope_state` is a caller-supplied callable;
-   with none, `skipped_out_of_scope` is 0 and third-party URLs pass through
-   (in the measured run, all 187 candidates were on `try.discourse.org`).
-   *Needed:* a real program-scope lookup, and a property that an unfiltered
-   graph is refused rather than probed.
-3. **Program-policy gating.** The recon vocabulary carries `program`,
-   `scope_rule`, `vulnerability_policy`, `weakness_class` and the
-   `eligible_class` / `ineligible_class` edges. *Needed:* map
-   `weakness_class → vuln_class` and drop techniques the program declares
-   ineligible, before anything is scheduled.
-4. **The four missing input claims** — each an observation recon does not yet
-   collect: `http_response_reflects_input` (the model carries no response
-   bodies at all), `can_influence_remote_fetch` (a measured claim rather than
-   the current 28-name hint list), `delayed_response` (a timing baseline per
-   surface), `server_stores_input` (submit-then-read-back),
-   `access_differs_by_session` (two-identity differential).
-5. **Surface metadata the dataclass has and the graph never fills.**
-   `_to_surface()` hardcodes `where="query"`, so `body` / `path` surfaces
-   cannot exist; `companions` (a submit button, a CSRF token's shape) and
-   `read_back` are always empty — which alone makes `xss_stored`
-   unimplementable even when claimed. *Needed:* a surface-shape extractor.
-6. **Session / auth material.** Cookies, seeded cookies and CSRF presence live
-   in `benchmarks/vwas/*/case.json` today, not in the graph. *Needed* for both
+### What recon still must supply, in dependency order
+
+1. **The input claims** — each an observation recon does not yet collect:
+   `http_response_reflects_input` (the model carries no response bodies),
+   `can_influence_remote_fetch` (a measured claim rather than a parameter-name
+   hint), `delayed_response` (a timing baseline per surface),
+   `server_stores_input` (submit-then-read-back), and
+   `access_differs_by_session` (a two-identity differential).
+2. **Request and surface shape.** The graph carries URL, parameter name and
+   location, not HTTP method, headers, body field types/defaults,
+   `companions` (a submit button, a CSRF token's shape) or `read_back` — which
+   keeps `xss_stored` unimplementable even when a claim exists. *Needed:* a
+   request-template / surface-shape extractor.
+3. **Session and auth material.** Cookies, seeded cookies and CSRF presence live
+   in `benchmarks/vwas/*/case.json`, not the graph. *Needed* for both
    differential techniques.
-7. **Multi-capability surfaces.** One param carries one capability
-   (strongest-wins), so a parameter that is *both* reflected and remote-fetch
-   cannot be both.
-8. **Non-URL attack surface.** The walk reads `kind="url"` only; services, IPs,
-   networks and organisations are untouched.
-9. **Chain inputs.** All eight manifests declare `postconditions` and the chain
+4. **Program-policy gating before scheduling.** `policy/eligibility.py` loads the
+   program's accepted classes and annotates findings, but the scheduler does not
+   drop a technique the program declares ineligible.
+5. **A binding scope lookup.** `--program` supplies the engine's scope and the
+   graph walk calls it, but `scope_state=None` (and `--allow-unscoped`) can still
+   let third-party hosts through; the unfiltered case is not refused by default.
+6. **Chain inputs.** All ten manifests declare `postconditions` and the chain
    query is computed over the world model, but nothing in the graph represents
    "what this probe established", so chains stay inert.
+7. **Wider non-URL kinds.** Services and cloud resources now become surfaces;
+   addresses, networks and organisations do not.
 
 ---
 
@@ -366,8 +362,9 @@ files for exit criteria and the deliberate deviations):
 * **The known-bug corpus** grew by one: `command_injection` (A05), proved live
   against the fixture at grade `differential`.
 
-**Current numbers:** 568 tests pass, 16 skip when the compose fixture is down;
-`mypy service/vuln_engine` is clean across 105 files.
+**Current numbers:** 911 passed, 18 skipped (2026-12-11; the skips are the
+compose fixture being down). `mypy service/vuln_engine` was clean on the last
+recorded audit.
 
 **The honest gap** is §7: the graph supplies one of eight capability claims, so
 breadth of technique is currently limited by breadth of *recon observation*,
@@ -452,9 +449,9 @@ What the product is
 
 Attackbot is meant to find security bugs in someone else's website, on a large scale, without a human driving it. It has two halves that work in sequence.
 
-The first half is a reconnaissance system. You point it at a domain and it goes and finds things: subdomains, open ports, running services, URLs, and the parameters those URLs accept. For a real run against one target it produced a picture containing 3,541 items — mostly URLs — and 2,806 relationships between them, saved as a single structured file. Think of it as a very thorough map of a property.
+The first half is a reconnaissance system. You point it at a domain and it goes and finds things: subdomains, open ports, running services, URLs, and the parameters those URLs accept. For a real run against one target it produced a picture containing 4,908 items — mostly URLs — and 4,778 relationships between them, saved as a single structured file. Think of it as a very thorough map of a property.
 
-The second half is the attack engine. It reads that map and tries to actually break something. It has eight "techniques" — small, focused programs, one per vulnerability class. One tries cross-site scripting by feeding a script into a search box and watching whether a browser executes it. Another tries blind SQL injection by feeding a parameter a command that makes the server wait four seconds, then measures whether it actually did. Another fetches a URL you control to see if the server will phone home. Eight of these exist today.
+The second half is the attack engine. It reads that map and tries to actually break something. It has ten "techniques" — small, focused programs, one per vulnerability class. One tries cross-site scripting by feeding a script into a search box and watching whether a browser executes it. Another tries blind SQL injection by feeding a parameter a command that makes the server wait four seconds, then measures whether it actually did. Another fetches a URL you control to see if the server will phone home. Ten of these exist today.
 
 How the two halves connect, and why that's the crux
 
@@ -472,7 +469,7 @@ We were reviewing a plan for a new feature — a system that reads public vulner
 
 First, the plan was written against a system that doesn't exist. All seven example programs in it used made-up function and parameter names — things like a noise-cost setting that is actually a read-only calculation, a probe object with fields that don't exist, a grammar object that means something entirely different from how the plan used it. Every single sample would have crashed on its first line. This is the classic failure of designing against documentation instead of code.
 
-Second, the plan described the wrong list. Every technique carries two separate lists. One says "these are the conditions that would make this technique worth running." The other says "here is what this technique actually does, when it succeeds." The plan only described the first, and told its reader that the first one is what decides whether a technique runs. It isn't. The second thing — a separate piece of code inside each technique — is what actually decides. For three of the eight techniques, the two lists disagree. So a technique built by following the plan would have looked perfectly correct and then never fired on anything, and nobody would have been told why.
+Second, the plan described the wrong list. Every technique carries two separate lists. One says "these are the conditions that would make this technique worth running." The other says "here is what this technique actually does, when it succeeds." The plan only described the first, and told its reader that the first one is what decides whether a technique runs. It isn't. The second thing — a separate piece of code inside each technique — is what actually decides. For several of the techniques, the two lists disagree. So a technique built by following the plan would have looked perfectly correct and then never fired on anything, and nobody would have been told why.
 
 Third, the plan invented two words. It referred to capabilities by names the system doesn't use. In this system, if you use a capability name that doesn't exist, nothing happens — the technique just quietly doesn't match. So an invented word isn't a typo, it's a switch that doesn't connect.
 
@@ -484,11 +481,11 @@ Here's the thing. The plan we were reviewing is about building more techniques. 
 
 Right now, when recon finishes a run and hands over its map, every surface it produces gets exactly one claim: "this is a normal public input." That's it. One of eight.
 
-So when the engine starts up and goes through its eight techniques asking "does this target meet my requirements," three of the eight say yes. Five say no. Those five never send a single request. They aren't slow, they aren't failing, they aren't reporting a problem — they are simply not present in the run.
+So when the engine starts up and goes through its ten techniques asking "does this target meet my requirements," some say yes and some say no. The ones that say no never send a single request. They aren't slow, they aren't failing, they aren't reporting a problem — they are simply not present in the run.
 
 And this is not a small thing to fix by tweaking the attack engine. It's a missing feature on the other half. The recon system has no capability to measure "this parameter makes the server fetch a remote address," because measuring it means actually making the server fetch something and watching — which means sending traffic, which recon has deliberately been built not to do. It has no capability to measure "this parameter influences response time," because that means timing requests. It has no capability to say "this input gets stored and shown to another user later," because that means submitting data and reading it back. And it cannot say anything about two users seeing different things, because recon runs as a single anonymous visitor and never has a second identity.
 
-There is one narrow exception. The system will assign the "fetches a remote URL" claim if a parameter is simply named something like  url ,  uri , or  redirect  — guessing from the name rather than proving anything. I checked the current map: thirty-five parameters, not one of them has a name like that. So even the guess never fires.
+There is one narrow exception. The system will assign the "fetches a remote URL" claim if a parameter is simply named something like  url ,  uri , or  redirect  — guessing from the name rather than proving anything. I checked the current map: 45 parameterised candidates plus 30 services, and not one of the parameters has a name like that. So even the guess never fires.
 
 Why this changes what should be built next
 
@@ -502,6 +499,6 @@ Two loose ends and one real decision.
 
 Loose end one: that self-contradicting comment inside the timing-injection code. Someone needs to decide which of the two behaviours is intended, and then the other one should be corrected. It's a comment, not logic, so it's a safe change — but I deliberately didn't make it, because picking the wrong one would mean changing how a technique behaves.
 
-Loose end two: the technical write-ups now agree with the code and are pinned to the specific code version they were checked against, so the next person can tell whether they've drifted. No engine code has been changed. All568 engine tests still pass.
+Loose end two: the technical write-ups now agree with the code and are pinned to the specific code version they were checked against, so the next person can tell whether they've drifted. No engine code has been changed. All 911 engine tests still pass.
 
 The real decision is about ordering. Either we fix the claim-supply problem on the recon side first — which is a genuine build, not a patch, and it's the thing everything else is waiting on — or we build the ingestion pipeline anyway and accept that its output sits idle. My read is that the first is right, and that a week spent on ingestion before then is a week that has to be redone once recon can finally supply the claims the techniques are waiting for. But that's a scheduling call about your priorities, and I'd rather you make it than have me quietly pick.

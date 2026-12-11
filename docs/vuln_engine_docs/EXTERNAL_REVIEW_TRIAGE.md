@@ -9,7 +9,7 @@ is the merged, verified diagnosis and the order the fixes went in.
 
 | # | Claim | Source | Verdict | Evidence |
 |---|---|---|---|---|
-| 1 | Capability gating requires *declared* claims; the engine cannot establish them | all three | **Correct — the #1 bottleneck** | every `surfaces()` gate reads `surface.capability == CAP_*`; the graph bridge supplies only `public_param`; two of eight techniques fire from recon alone (`seed/from_graph.py`, measured in the docs) |
+| 1 | Capability gating requires *declared* claims; the engine cannot establish them | all three | **Correct — the #1 bottleneck** | every `surfaces()` gate reads `surface.capability == CAP_*`; the graph bridge supplies only `public_param`; two of ten techniques fire from recon alone (`seed/from_graph.py`, measured in the docs) |
 | 2 | SQLi/command-injection proof shows *a delay*, not *SQL interpretation* | ChatGPT | **Correct and the sharpest catch of the three** | `TimingVerifier` proves `median(injected) - median(baseline) >= margin` and nothing more; the same grammar and oracle serve both classes, so the finding's *class attribution* rests entirely on which folder proposed it |
 | 3 | IDOR/authorization proof is status-code-only | ChatGPT + DeepSeek | **Correct** | `AuthorizationVerifier` buckets only statuses; a 200 carrying an empty/neutral body is indistinguishable from a 200 carrying the object — both "allowed" |
 | 4 | The technique corpus is small | all three | **Correct but not the bottleneck** | 8 folders; yet a correct technique added today still cannot fire on a graph-derived surface (claim #1). Adding techniques before fixing #1 widens an inert corpus |

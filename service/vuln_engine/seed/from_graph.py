@@ -290,6 +290,8 @@ def _is_tracker(name: str) -> bool:
 def _new_report(infer_remote_fetch: bool) -> dict[str, Any]:
     return {
         "urls_considered": 0,
+        "urls_read": 0,
+        "urls_from_parameterised_read": 0,
         "params_considered": 0,
         "skipped_no_param": 0,
         "skipped_out_of_scope": 0,
@@ -645,6 +647,55 @@ def _candidates_for_cloud_node(
     return []
 
 
+def _union_parameterised_urls(
+    backend: Any,
+    urls: list[dict[str, Any]],
+    *,
+    url_limit: int,
+    min_score: int | None,
+    report: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Union the priority read with the edge-aware read, deduped by node id.
+
+    ``top_by_score`` is bounded, and the bound is a real defect rather than a
+    hypothetical: the shipped ``graph_state.json`` holds 2804 URL nodes against
+    a 2000 limit, so the walk never saw 804 of them and a parameter observed on
+    one of those could not become a surface at all. Fairness at the surface cap
+    cannot help what the read never returned.
+
+    The supplemental read asks only for URL nodes that carry an
+    ``observed_parameter`` edge — precisely the set the walk can use — so the
+    bound applies to the candidate-bearing set instead of the whole URL kind.
+    A backend that does not implement the read (a test double, a future store)
+    yields the priority read unchanged, which is the previous behaviour.
+    """
+    reader = getattr(backend, "parameterised_urls", None)
+    if not callable(reader):
+        report["urls_read"] = len(urls)
+        return list(urls)
+    try:
+        supplemental = reader(limit=max(1, url_limit), min_score=min_score)
+    except Exception:  # noqa: BLE001 - the priority read must still stand
+        report["urls_read"] = len(urls)
+        return list(urls)
+    supplemental = list(supplemental or ())
+    if len(supplemental) >= max(1, url_limit):
+        report["parameterised_urls_capped"] = True
+
+    merged: dict[str, dict[str, Any]] = {
+        str(node.get("id") or ""): node for node in urls
+    }
+    added = 0
+    for node in supplemental:
+        node_id = str(node.get("id") or "")
+        if node_id and node_id not in merged:
+            merged[node_id] = node
+            added += 1
+    report["urls_from_parameterised_read"] = added
+    report["urls_read"] = len(merged)
+    return list(merged.values())
+
+
 def collect_candidates(
     backend: Any,
     *,
@@ -681,6 +732,15 @@ def collect_candidates(
     # bounded read is never mistaken for the whole attack surface.
     if len(urls) >= max(1, url_limit):
         report["urls_capped"] = True
+    # The priority read stops at ``url_limit``; the edge-aware read recovers the
+    # parameterised URLs it never returned (see the helper's docstring).
+    urls = _union_parameterised_urls(
+        backend,
+        urls,
+        url_limit=url_limit,
+        min_score=min_score,
+        report=report,
+    )
 
     candidates: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()

@@ -45,10 +45,10 @@ class GraphBackend(Protocol):
     """Read-only view of a property graph. The only surface callers may use.
 
     Implementations: ``JsonFileBackend`` (today), ``Neo4jBackend`` (the graphdb
-    migration). The protocol is deliberately small: seven questions — node,
-    edges, neighbors, priority, search, stats, and the self-describing header.
-    If a new storage engine cannot answer these, the tool layer should not
-    grow to accommodate it.
+    migration). The protocol is deliberately small: eight questions — node,
+    edges, neighbors, priority, the edge-aware parameterised read, search,
+    stats, and the self-describing header. If a new storage engine cannot
+    answer these, the tool layer should not grow to accommodate it.
     """
 
     def node(self, node_id: str) -> dict[str, Any] | None: ...
@@ -70,6 +70,13 @@ class GraphBackend(Protocol):
         limit: int = 20,
         band: str | None = None,
         kind: str | None = None,
+        min_score: int | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    def parameterised_urls(
+        self,
+        *,
+        limit: int = 2000,
         min_score: int | None = None,
     ) -> list[dict[str, Any]]: ...
 
@@ -283,6 +290,38 @@ class JsonFileBackend:
             and (band is None or n.get("band") == band)
             and (kind is None or n["kind"] == kind)
             and (min_score is None or (n.get("score") or 0) >= min_score)
+        ]
+        return _sorted_rows(rows)[: max(1, limit)]
+
+    def parameterised_urls(
+        self,
+        *,
+        limit: int = 2000,
+        min_score: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """URL nodes that carry at least one outgoing ``observed_parameter``.
+
+        The edge-aware counterpart of :meth:`top_by_score`: priority alone is a
+        *bounded* read, and a URL outside the bound can never become a surface
+        even though the walk has a use for it. A node with a parameter edge is
+        the only kind of URL node the seed can use, so this answers "what did
+        the walk actually miss?" without widening the priority read.
+
+        Score is deliberately *not* required — the nodes this exists to recover
+        are the low-scored ones. ``min_score`` is still honoured when a caller
+        asks, and ``limit`` bounds the read like every other one here.
+        """
+        parameterised = {
+            edge.get("from")
+            for edge in self._doc_loaded().get("edges", ())
+            if str(edge.get("type") or "") == "observed_parameter"
+        }
+        rows = [
+            node
+            for node_id, node in self._nodes_loaded().items()
+            if node.get("kind") == "url"
+            and node_id in parameterised
+            and (min_score is None or (node.get("score") or 0) >= min_score)
         ]
         return _sorted_rows(rows)[: max(1, limit)]
 

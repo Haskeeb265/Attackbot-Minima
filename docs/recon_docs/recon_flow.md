@@ -16,27 +16,27 @@ This doc visualizes the Attackbot_v2 recon pipeline as a set of Mermaid diagrams
 
 ## 1. Component Glossary (who is who)
 
-`Status` is against the code on 2026-09-16; `Planned home` is where the component
-was intended to live, which is **not** a statement that the file exists.
+`Status` is against the code on 2026-12-11; the shipped module path is shown
+where it differs from the original proposal.
 
-| # | Component | Stage | Role in the system | Planned home | Status |
+| # | Component | Stage | Role in the system | Shipped home | Status |
 |---|-----------|-------|--------------------|---------------|--------|
 | — | **PostgreSQL 16** | existing | Source of seed data (HackerOne programs, scopes, weaknesses) | `db/` | **built** (`docker-compose.yml`, `db/`) |
-| — | **Neo4j Community** | S0/S1 | **Graph of record** — every node/edge with provenance | `service/recon_pipeline/platform/graph/` | **client + schema + CRUD built**; nothing writes to it yet |
-| — | **Redis** | S0/S8/S9 | **Queues** (Streams) + **hot cache** (scores) | `shared/redis_client.py` | not started (URL configured only) |
-| **Seed Ingestion** | S4 | Reads Postgres → creates `Organization` + `Asset` seed nodes | `pipeline/seeds.py` | not started |
-| **crt.sh Source** | S5 | CT-log subdomain/SAN enumeration + wildcard detection | `sources/crtsh.py`, `sources/dns.py` | **built standalone** as `.../passive/crtsh.py` + `.../passive/wildcard.py` (files, not graph) |
-| **Wayback Source** | S6 | Historical URL harvest via CDX API | `sources/wayback.py` | **built standalone** as `.../passive/wayback.py` |
-| **Extraction & Normalization** | S3 | Raw artifacts → **canonical candidate nodes** + `content_hash` | `extract/` | partial: hostname canonicalization/validation + provenance in `passive/normalize.py`; no `content_hash`, no artifact extractors |
-| **Scoring Engine** | S2 | `FinalScore = Σ(w·d·c) − penalties` → Active/Warm/Cold + `ScoreAudit` | `scoring/` | not started |
-| **Graph CRUD** | S1 | Idempotent `MERGE` of nodes/edges, constraints, indexes | `service/recon_pipeline/platform/graph/` | **built** (`schema.py`, `repository.py`, `client.py`) |
-| **Hot Cache** | S8 | Derived score cache for fast hot-path reads | `queue/` (cache layer) | not started |
-| **Queue Workers** | S9 | Redis Streams consumer groups; 5 worker roles | `queue/` | not started |
-| **Recursion Gate + Dispatcher** | S10 | Relevance filter (hard/soft signals), token-bucket rate limiting, priority | `pipeline/gate.py` | partial: the active stage resolves/brute-forces/recurses under its own limits, with no dispatcher or gate |
-| **Stealth & Resilience** | S12 | Transport adapter, identity coherence, pacing/backoff, WAF + CAPTCHA detection, source quarantine, DNS volume budget | `service/recon_pipeline/platform/stealth/` | **partial** — direct mode only; no proxy pools |
-| **Re-scoring & Pruning** | S11 | Penalty re-verification, re-score on change, state flips, job cancel, archive | `pipeline/` (rescore loop) | not started |
-| **LLM Classification** | S13 | Advisory classification + recon plan (Cerebras / Groq fallback) | `llm/classifier.py` | not started (no provider SDK or key) |
-| **Observability** | S14 | Score audit, DLQ ops, differential monitoring | `observability/` | not started (each asset-pipeline stage writes its own `report.json`) |
+| — | **Neo4j Community** | S0/S1 | Graph of record — nodes/edges with provenance | `service/recon_pipeline/platform/graph/` | **built (snapshot writers)** — settled vocabulary + whitelist backend; `--push-neo4j` loads the asset model, `program_graph.py` loads the program layer; no incremental writer |
+| — | **Redis** | S0/S8/S9 | Queues (Streams) + hot cache (scores) | `platform/cache.py`, `platform/queueing.py` | **partial** — client + cache + producer/DLQ built and degrade cleanly; no Redis service in compose and no consumer workers |
+| **Seed Ingestion** | S4 | Reads Postgres → program/scope nodes | `platform/programs.py`, `platform/graph/program_graph.py` | **built** (program layer; `--program HANDLE` on both CLIs) |
+| **crt.sh Source** | S5 | CT-log subdomain/SAN enumeration + wildcard detection | `.../passive/crtsh.py`, `.../passive/wildcard.py` | **built** |
+| **Wayback Source** | S6 | Historical URL harvest via CDX API | `.../passive/wayback.py` | **built** |
+| **Extraction & Normalization** | S3 | Raw artifacts → canonical candidates | per-pipeline `normalize.py` + `extract.py`, `jscrawl.py`, `forms.py` | **partial** — canonicalization and extractors exist; no secret/artifact extractors, no `content_hash` |
+| **Scoring Engine** | S2 | Evidence score → bands + `ScoreAudit` | `platform/scoring.py` | **built** (pure, audited; used by `graph_normalize`) |
+| **Graph CRUD** | S1 | Idempotent merge of nodes/edges, constraints, indexes | `platform/graph/` | **built (snapshot)** — merge-on-identity, relationship whitelist; no general CRUD repository |
+| **Hot Cache** | S8 | Derived score cache for fast hot-path reads | `platform/cache.py` | **built (producer side)** — degrades to a miss |
+| **Queue Workers** | S9 | Redis Streams consumer groups; worker roles | `platform/queueing.py` | **partial** — topology, producer, spool, DLQ; no consumer pool |
+| **Recursion Gate + Dispatcher** | S10 | Relevance filter, token-bucket rate limiting, priority | `platform/dispatch.py`, `platform/escalation.py` | **built** — deny-by-default ALLOW/DEFER/DENY with reasons and budgets |
+| **Stealth & Resilience** | S12 | Transport adapter, identity coherence, pacing/backoff, WAF + CAPTCHA detection, source quarantine, DNS volume budget | `platform/stealth/` | **built** — direct egress or a static proxy pool; no managed proxy health/geo, no CAPTCHA solving |
+| **Re-scoring & Pruning** | S11 | Penalty re-verification, re-score, state flips, archive | `platform/lifecycle.py` | **built** — rescore, prune-after-N, diffs |
+| **LLM Classification** | S13 | Advisory classification | `platform/enrich.py` | **built, key-gated** — no key ⇒ `available=False`, "no opinion" |
+| **Observability** | S14 | Run registry, DLQ ops, metrics | `platform/observability.py` | **partial** — registry/metrics/DLQ; no alerting sinks |
 
 ---
 

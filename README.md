@@ -33,11 +33,11 @@ Be aware that the plan documents describe much more than what exists:
   invented). Program-level attributes (status, URL, name, description, policy,
   disclosure, safe-harbour, bounty flags) persist alongside the scopes.
 - Recon graph seam (`service/recon_pipeline/platform/graph/`): the journaling
-  write sink with the degrade contract. The pre-run Neo4j schema (labels,
-  constraints, CRUD repository) was removed on 2026-09-19 — it was designed
-  before any recon run existed; the replacement will be designed from
-  `graph_state.json`, the observed-reality anchor the first converged run
-  produced.
+  write sink with the degrade contract, a settled vocabulary
+  (`pipelines/graph_normalize/vocabulary.py`), and Neo4j backends for the asset
+  snapshot (`--push-neo4j`) and the scraper's program layer
+  (`program_graph.py`). Both merge on canonical identity; neither is an
+  incremental writer yet.
 - Recon asset pipeline, `subdomain_domain_wildcards`, **complete**: passive
   enumeration, active resolution/bruteforce/recursion/zone-transfers, and
   permutation — each independently runnable with its own report.
@@ -46,8 +46,10 @@ Be aware that the plan documents describe much more than what exists:
   classification, the L0–L3 scan ladder and nmap service identification — file
   output only (`service/recon_pipeline/pipelines/port_service_host/`).
 - Recon asset pipeline, `url_endpoint`, **built**: historical-URL harvest (Wayback
-  CDX, Common Crawl, urlscan.io + `gau`) into a canonical union, then extraction of
-  endpoints, parameters, JS bundles, source maps and interesting files
+  CDX, Common Crawl, urlscan.io + `gau`) into a canonical union, extraction of
+  endpoints, parameters, JS bundles, source maps and interesting files, then the
+  S24 JS-bundle crawl and the form/body-parameter crawl — both declared stages of
+  the canonical pipeline — and policy-gated live validation
   (`service/recon_pipeline/pipelines/url_endpoint/`).
 - Recon asset pipeline, `asn_cidr`, **built**: network-ownership discovery —
   RIPEstat + RDAP (keyless) expand an address or AS seed into the ASNs and CIDRs
@@ -62,15 +64,16 @@ Be aware that the plan documents describe much more than what exists:
   CNAME claims are the takeover detector's raw material
   (`service/recon_pipeline/pipelines/cloud_resource/`).
 - Pipeline `graph_normalize`, **built**: the asset model *and the handoff to the
-  vulnerability finder*. It reads the collector pipelines' artifacts (files only) and
+  vulnerability finder*. It reads all five collector pipelines' artifacts and
   normalises every row into one model of typed nodes and edges, each carrying its
   provenance, its trust class (`declared` / `observed` / `discovered` /
   `inferred`), its S2 **score and band** — with the audit that produced them — and,
   with a scope engine present, its scope verdict. The run emits
   **`graph_state.json`**: one self-describing document (nodes + edges + both
   contracts + a computed integrity check) that a consumer loads without joining
-  anything. Deterministic JSONL too, and **no graph writes**: the schema is not
-  final, so the label mapping lives in one file that is emitted with every run
+  anything. Deterministic JSONL too. `--push-neo4j` loads the same document into
+  Neo4j through the whitelist-validated backend; the `publish` stage offers every
+  write to the platform's journaling sink
   (`service/recon_pipeline/pipelines/graph_normalize/`).
 - **ASM platform** (`service/recon_pipeline/platform/`) — the layer every
   pipeline consumes: the plugin contract + registry + one run path, evidence
@@ -90,13 +93,15 @@ Be aware that the plan documents describe much more than what exists:
   `python -m service.recon_pipeline.platform.graph.program_graph --program HANDLE`.
 - **`python -m service.recon_pipeline`** — the canonical CLI: `list` the
   discovered pipelines, `run` them against a target, read the run `history`,
-  inspect the `dlq`, and `replay` reports the graph writes awaiting the future
-  schema. Adding an asset pipeline means
+  inspect the `dlq`, and `replay` reports journaled graph writes that have not
+  been merged. Adding an asset pipeline means
   adding one folder under `pipelines/` exposing `MANIFEST` + `PIPELINE`; nothing
   else in the tree changes (see
   [`service/recon_pipeline/README.md`](service/recon_pipeline/README.md)).
-- `run_recon.py` — the legacy combined-report workflow; still runs every
-  pipeline and assembles `RECON_<target>_OUTPUT.md` from the stage reports.
+- `run_recon.py` — the legacy combined-report workflow; runs the five collector
+  pipelines and assembles `RECON_<target>_OUTPUT.md` from the stage reports. It
+  does **not** run `graph_normalize`; use `python -m service.recon_pipeline run`
+  (or run `graph_normalize` after it) when you need `graph_state.json`.
 - **Vuln engine** (`run_engine.py`, `service/vuln_engine/`) — deterministic,
   deny-by-default techniques over declared *and* graph-derived surfaces, with
   advisory LLM junctions (rank / synthesize / write / hypothesize / reflect /
@@ -110,27 +115,27 @@ Be aware that the plan documents describe much more than what exists:
 - Stealth & resilience layer (`service/recon_pipeline/platform/stealth/`), wired into every
   active step: coherent per-host browser identities, pacing with jitter/backoff,
   WAF + challenge detection, persistent quarantine with a passive-only fallback,
-  a per-resolver DNS volume budget, and transports with an honest capability
-  report. Direct mode only — no proxy pools yet.
+  a per-resolver DNS volume budget, transports with an honest capability report,
+  and a configurable static proxy pool (`STEALTH_PROXIES`) rotated per request
+  with bounded retries. Direct egress remains the default.
 
 **Planned, not built**
 
-- Journaling the recon-asset snapshot through the graph *sink* (the merge-on-
-  write path with degrade-on-down): `graph_normalize --push-neo4j` now loads
-  `graph_state.json` into Neo4j directly (merge by identity, idempotent, and
-  both layers — program intelligence and recon assets — live in one store),
-  but the writers' journal/replay machinery is still unused by pipelines.
+- **Incremental** graph writes through the sink: `graph_normalize --push-neo4j`
+  loads a finished `graph_state.json` (merge by identity, idempotent) and the
+  program loader writes the program layer, but the sink's merge-on-write path is
+  still journal-only and the `publish` stage's offers are not drained into a
+  database.
 - Queue **workers**: the topology, producer, spool and DLQ exist, but no
   long-running consumer pool drains the streams yet.
-- Correlation (certificate/favicon/JARM clustering, reverse-WHOIS pivots,
-  third-party/takeover detection) and the remaining v2 source classes (code
-  dorking, mobile, secrets).
+- Correlation (certificate/favicon/JARM clustering, reverse-WHOIS pivots) and
+  the remaining v2 source classes (code dorking, mobile, SaaS footprint,
+  content discovery, secrets). The takeover detector for dangling buckets is
+  built (`cloud_resource/takeover.py`).
 - A real LLM provider key (S13 is built but key-gated) and alerting sinks (S14).
-- Proxy pools and CAPTCHA handling in the stealth layer; Redis-backed shared
+- **Managed** proxy pools (health, geo, procurement) and CAPTCHA handling; a
+  static proxy pool via `STEALTH_PROXIES` is built. Redis-backed shared
   quarantine.
-- **No pipeline calls the graph sink yet** — the writers and their journal
-  exist; `graph_normalize --push-neo4j` loads the final model into Neo4j, and
-  intermediate results still land only in each pipeline's `output/`.
 
 The authoritative status per stage is in the two plan documents, each of which
 carries an implementation-status section:
@@ -144,7 +149,7 @@ carries an implementation-status section:
 | Path | What it holds |
 |---|---|
 | `main.py`, `config.py` | the scraper entry point and the single `.env` loader |
-| `run_recon.py` | runs all five recon pipelines and assembles the combined report |
+| `run_recon.py` | runs the five collector pipelines and assembles the combined report (not `graph_normalize`) |
 | `run_engine.py` | the vuln engine CLI: fixture / target / program profiles, `--from-graph`, `--graph-agent`, `--campaign`, `--replay` |
 | `service/ui/` | the operator UI — one local web app over the artifacts: program scope, recon logs, the surface graph, engine inputs, the realtime world-log tail, engine output, and a job launcher ([`service/ui/README.md`](service/ui/README.md)) |
 | `NOVELTY.md` | the north-star anchor: the engine's unseen/novel-bug capability — the measurement, the proof ladder, and the append-only proof log |
@@ -159,7 +164,7 @@ carries an implementation-status section:
 | `service/recon_pipeline/pipelines/url_endpoint/` | the historical-URL / endpoints / parameters pipeline |
 | `service/recon_pipeline/pipelines/asn_cidr/` | the ASN / CIDR network-ownership discovery pipeline |
 | `service/recon_pipeline/pipelines/cloud_resource/` | the storage-bucket discovery pipeline (S3 / Azure / GCS; probes providers, never the target) |
-| `service/recon_pipeline/pipelines/graph_normalize/` | the asset model — the collectors' artifacts → one scored node/edge model, emitted as `graph_state.json` for the vulnerability finder (file-only) |
+| `service/recon_pipeline/pipelines/graph_normalize/` | the asset model — the collectors' artifacts → one scored node/edge model, emitted as `graph_state.json` (consumed by the vuln engine; `--push-neo4j` loads Neo4j) |
 | `shared/` | DB pool, color logging, API connectors |
 | `tests/` | `recon/` (hermetic pytest suite) · `scraper/` (live-DB scripts) |
 | `docs/` | all prose documentation — see [`docs/README.md`](docs/README.md) |

@@ -121,7 +121,7 @@ Design rules that the code enforces:
   limit defaults from the stealth layer's per-host QPS, so pacing cannot drift
   between stages.
 
-## 2b. Stealth & resilience (built, direct mode)
+## 2b. Stealth & resilience (built; direct egress or a static proxy pool)
 
 `service/recon_pipeline/platform/stealth/` implements the spec's §5.1 layer — the part that
 keeps active recon from being trivially fingerprinted, and keeps DNS enumeration
@@ -145,6 +145,11 @@ under published detection thresholds:
 - **Transport** (`transport.py`) — `curl_cffi` (full impersonation, optional) >
   `requests` (header order, Python TLS), with the actual capabilities reported
   per run. Nothing here disables certificate verification.
+- **Egress** (`transport.py` + `settings.py`) — `STEALTH_PROXIES` or
+  `STEALTH_PROXY_FILE` configures a round-robin pool; one proxy per request, and
+  a transport failure (or a 407) retries on the next egress (`STEALTH_PROXY_RETRIES`).
+  An empty pool is direct egress. Procurement, health scoring and geo selection
+  are not built.
 
 `PASSIVE_ONLY=1` is a global kill switch the orchestrator and both stages
 enforce independently.
@@ -268,19 +273,20 @@ Design rules the code enforces:
 
 Its own R&D doc is [`asn_cidr/DESIGN.md`](../../service/recon_pipeline/pipelines/asn_cidr/DESIGN.md).
 **Not built:** per-prefix RDAP sweeps (rate budget first), peer-ASN expansion,
-and graph writes — the `ASN`/`CIDR` labels and `BELONGS_TO_ASN`/`ANNOUNCED_BY`
-edges exist in `schema.py` and the platform sink can write them, but this
-pipeline still emits files only.
+and incremental graph writes — the `ASN`/`CIDR` kinds and
+`BELONGS_TO_ASN`/`ANNOUNCED_BY` edges exist in the settled vocabulary and reach
+Neo4j through `graph_normalize --push-neo4j`, but this pipeline itself emits
+files only.
 
-## 2f. Asset model — `graph_normalize` (built, file-only by design)
+## 2f. Asset model — `graph_normalize` (built; files, plus `--push-neo4j`)
 
 `service/recon_pipeline/pipelines/graph_normalize/` is the pipeline that answers
-*what do the other four have to do with each other*. It reads their artifacts
+*what do the other five have to do with each other*. It reads their artifacts
 (files only — it imports no sibling code and re-runs nothing) and normalises
 every row into one model of typed nodes and edges:
 
 ```
-collect    names · ports · URL · network artifacts
+collect    names · ports · URL · network · cloud artifacts
    ↓
 merge      rows → nodes + edges, deduped by identity, trust merged strongest-wins
    ↓scope      every place (domain · ip · network) → the platform scope engine's verdict
@@ -345,21 +351,21 @@ Design rules the code enforces:
   both contracts (label mapping + weight table) and a *computed* integrity check
   (every edge endpoint resolves to a node in the file), so the downstream
   vulnerability-finder engine joins nothing to act on a run.
-- **No database writes.** The pre-run Neo4j schema was removed on 2026-09-19
-  (it predated any observed recon output); the replacement will be designed
-  from this pipeline's `graph_state.json`, so `emit` writes files and
-  `report.json` says `graph_written: false` with the reason. The mapping from
-  neutral kinds to whatever the new schema labels lives in one file
-  (`vocabulary.py`) and is emitted with every run; a test asserts every kind
-  and edge type has one.
+- **No *incremental* database writes.** `emit` writes files by default;
+  `--push-neo4j` then bulk-loads the same document through the
+  whitelist-validated `neo4j_backend.py` (merge on identity). What is still
+  missing is a writer that merges the `publish` stage's per-write offers, so
+  `report.json` says `graph_written: false` and the sink journals. The mapping
+  from neutral kinds to graph labels lives in one file (`vocabulary.py`) and is
+  emitted with every run; a test asserts every kind and edge type has one.
 
-Measured on `qbsco.net` (2026-09-18, all four siblings refreshed that morning):
-9 812 rows → **6 817 nodes / 6 842 edges** in 0.8 s (an 8.58 MB state document),
-3 481 nodes annotated with a
-scope verdict (13 `in_scope`, 3 467 `needs_review`, 1 `out_of_scope`), 6 815
-scored (bands: 59 core, 11 high, 6 690 medium, 55 low; 2 left unscored because
-nothing claimed them), 11 orphans and 3 real property conflicts (Cymru and
-RIPEstat spell three AS names differently) reported rather than resolved.
+Measured on `qbsco.net` (2026-12-09, four of five collector artifacts present):
+7 475 rows → **4 908 nodes / 4 778 edges** in 1.19 s (an 8.28 MB state document):
+2 804 URL, 2 054 network, 30 service, 8 domain, 5 organization, 4 IP,
+2 parameter and 1 ASN node. 4 900 nodes were annotated with a scope verdict,
+4 489 scored (103 core, 361 high, 3 487 medium, 538 low; 419 unscored because
+nothing claimed them), and 190 orphans plus 1 real property conflict were
+reported rather than resolved.
 **Four live-run defects were found and fixed** — the platform contract silently
 omitted the handoff document; every pure RDAP allocation (Cloudflare and
 Microsoft ranges, which carry no ASN) was dropped from the model; the standalone
@@ -469,8 +475,8 @@ The platform's parts, and the honest state of each:
 | `lifecycle.py` | S11 | **built** — re-scoring with evidence staleness, prune-after-N-runs to an archive, appear/disappear diffs |
 | `enrich.py` | S13 | **built, key-gated** — advisory labels only; without a key it reports `available=False` and every method answers "no opinion" |
 | `observability.py` | S14 | **built (file-backed)** — run registry, metrics, DLQ surface; no alerting sinks |
-| `graph/` | — | **seam only** — the pre-run schema/CRUD/client were removed 2026-09-19 (designed before any run existed); `GraphSink` journals offered writes until the schema is redesigned from `graph_state.json` |
-| `stealth/` | S12 | **built, direct mode** — see §2b |
+| `graph/` | S1 | **built (snapshot)** — settled vocabulary, a whitelist-validated Neo4j backend used by `graph_normalize --push-neo4j` and the program loader, and `GraphSink` journaling offers for the not-yet-wired incremental writer |
+| `stealth/` | S12 | **built, direct or static proxy pool** — see §2b |
 
 **Graceful degrade is a contract, not a nicety.** With Redis and Neo4j down the
 live run below still completed and reported each cause:
@@ -486,53 +492,52 @@ The full module-by-module detail is in [`PLATFORM.md`](PLATFORM.md); the
 contract itself is in
 [`service/recon_pipeline/README.md`](../../service/recon_pipeline/README.md).
 
-## 3. Graph layer (the seam, between schemas)
+## 3. Graph layer (settled vocabulary, snapshot writers)
 
-`service/recon_pipeline/platform/graph/` holds one file with a deliberate job:
+`service/recon_pipeline/platform/graph/` holds the graph seam:
 
-- `ingest.py` — `GraphSink`, what a pipeline receives as `context.graph`. The
-  pre-run schema guess (labels, relationships, constraints, CRUD, client) was
-  **removed on 2026-09-19**: it was designed from the plan before a single
-  recon artifact existed, and the first converged run then produced
-  `graph_state.json` — 6 476 assets of observed reality the replacement schema
-  should be argued from, not guessed again. Until that discussion settles, the
-  sink journals every offered write (canonical identity + payload, written
-  schema-agnostically so the future migration can replay them) and reports
-  `available=False` with that reason; `python -m service.recon_pipeline replay`
-  reports the debt instead of pretending to flush anything.
+- `vocabulary.py` (under `pipelines/graph_normalize/`) is the settled schema — ten node kinds, twelve claim-typed edges, plus the program-intelligence layer. `neo4j_backend.py` refuses any relationship type not in that whitelist.
+- `neo4j_backend.py` — the storage implementation. Nodes merge on canonical
+identity (`kind:identity`), `first_seen` is write-once, `last_seen` ratchets
+forward; a reload upserts rather than duplicates.
+- `program_graph.py` — loads the scraper's program layer from PostgreSQL
+(`Program`, `ScopeRule`, `VulnerabilityPolicy`, `WeaknessClass`).
+- `reader.py` — the read-only `GraphBackend` protocol the vuln engine's tool
+layer speaks; the file backend and the Neo4j backend implement the same
+methods.
+- `ingest.py` — `GraphSink`, what a pipeline receives as `context.graph`. It
+journals every offered write (canonical identity + payload) and reports
+`available=False`; no pipeline's offers are merged incrementally into Neo4j.
 
-Two mechanics the live runs *proved* carry into whatever comes next: a run must
-never fail because storage is down (journal-then-replay), and writes must merge
-by canonical identity rather than append (idempotent re-runs). The removed
-design's last revision is in git history if the schema discussion wants to
-consult it.
+Two mechanics the live runs *proved* and the code now enforces: a run must never
+fail because storage is down (journal-then-replay, and the loaders degrade), and
+writes merge by canonical identity rather than append (idempotent re-runs).
 
 ## 4. Planned (not built)
 
 What the spec family still describes and the code does not do:
 
-- **A consumer for the graph state, and the schema to write it to.**
-  `graph_normalize` emits `graph_state.json` (plus `nodes.jsonl` / `edges.jsonl`)
-  and deliberately writes no database rows (§2f). The pre-run schema was
-  removed (2026-09-19) so the replacement can be designed from the observed
-  data; the vulnerability-finder engine that would read the state document does
-  not exist yet, and `CONCERNS.md` #4 tracks both.
-- **Seed ingestion from Postgres (S4's other half).** Nothing reads the
-  scraper's program tables — the HackerOne scrape is still a disconnected
-  island, and scope files are still prepared by hand. Whether the graph gets an
-  `Organization` anchor at all is part of the schema discussion.
+- **Incremental graph writes.** `graph_normalize --push-neo4j` bulk-loads a
+finished document and the program loader writes the program layer, but the
+sink's merge-on-write path is journal-only. There is no transaction against a
+live graph of record.
 - **Queue workers.** The Streams topology, producer, spool and DLQ exist; the
-  long-running consumer/worker pool that makes the loop event-driven does not —
-  execution is still one synchronous run.
-- **Correlation** (§3 row 18): certificate/favicon/JARM clustering, reverse-WHOIS
-  pivots, `ThirdPartyService` and takeover detection. Pipelines hand the platform
-  assets now, but nothing links one pipeline's asset to another's.
+long-running consumer/worker pool that makes the loop event-driven does not —
+execution is still one synchronous run.
+- **Correlation** (§3 row 18): certificate/favicon/JARM clustering and
+reverse-WHOIS pivots. The subdomain-takeover detector for dangling buckets is
+built (`cloud_resource/takeover.py`); SaaS footprint enumeration is not.
 - **LLM classification with a real provider** (S13 needs a key; the module is
-  built and key-gated) and **S14 alerting sinks** (no monitoring exists here).
-- **Stealth's remaining pieces:** proxy pools, CAPTCHA handling, Redis-backed
-  shared quarantine — see `stealth/README.md` §6.
-- **Asset types with no pipeline yet:** source code/repo, mobile (Android/iOS),
-  executables, hardware/IoT, smart contracts, AI models, Windows Store.
+built and key-gated) and **S14 alerting sinks** (no monitoring exists here).
+- **Stealth's remaining pieces:** *managed* proxy pools (the static pool is
+built; procurement, health and geo selection are not), CAPTCHA handling and
+Redis-backed shared quarantine — see `stealth/README.md` §6.
+- **Asset types with no pipeline yet:** content discovery, source code/repo,
+mobile (Android/iOS), executables, hardware/IoT, smart contracts, AI models,
+Windows Store.
+- **Per-target artifact namespacing.** Collector `output/` dirs and
+`graph_state.json` are fixed paths, so multi-domain programs overwrite each
+other (CONCERNS #9c).
 
 The stage-by-stage status is maintained in the plans themselves:
 [`IMPLEMENTATION_PLAN.md`](../recon_docs/IMPLEMENTATION_PLAN.md) (S0–S14) and
@@ -548,8 +553,8 @@ The stage-by-stage status is maintained in the plans themselves:
   and the stage READMEs
 - `service/recon_pipeline/platform/{contract,registry,runner}.py` and
   `service/recon_pipeline/cli.py`; `docs/codebase/PLATFORM.md`
-- `service/recon_pipeline/platform/graph/{schema,repository,client,ingest}.py`,
-  `tests/recon/test_repository.py`
+- `service/recon_pipeline/platform/graph/{ingest,reader,neo4j_backend,program_graph,tools}.py`,
+  `pipelines/graph_normalize/vocabulary.py`, `tests/recon/test_graph_*.py`
 - `service/recon_pipeline/platform/stealth/{identity,pacing,detect,quarantine,dns_budget,transport,session}.py`,
   `tests/recon/test_stealth_*.py` (156 hermetic tests), and the live-capture
   evidence cited in `stealth/README.md`
@@ -564,6 +569,6 @@ The stage-by-stage status is maintained in the plans themselves:
   and `tests/recon/test_cloud_resource.py` (49 tests); the live run and the
   Azure lessons cited in its `README.md`/`DESIGN.md`
 - `service/recon_pipeline/pipelines/graph_normalize/{vocabulary,normalize,sources,merge,score,state,emit,main,contract}.py`
-  and `tests/recon/test_graph_normalize.py` (53 tests); the model counts, band
+  and `tests/recon/test_graph_normalize.py` (64 tests); the model counts, band
   distribution and the two live-run defects cited in its README
 - `docs/recon_docs/*` for the planned stages (explicitly marked as intent)

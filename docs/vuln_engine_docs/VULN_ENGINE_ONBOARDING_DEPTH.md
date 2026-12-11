@@ -1179,7 +1179,7 @@ Two rules make it safe to trust: **code navigates, the model does not** (a
 re-run yields the same surfaces in the same order; a replay works with the key
 removed), and **a derived surface is a claim, never a conclusion**. The measured
 catch: recon is passive, so the graph alone supplies a narrow set of claims —
-two of the eight techniques can fire from the graph alone; the rest need
+two of the ten techniques can fire from the graph alone; the rest need
 `--elicit`, the two-gate prober, or an operator. Service and cloud nodes arm
 nothing in the classic pass paramless (the two-gate prober or the world model
 consumes them), and everything skipped is counted in the report rather than

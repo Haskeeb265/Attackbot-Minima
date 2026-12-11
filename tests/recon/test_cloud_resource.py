@@ -607,11 +607,12 @@ def test_the_pipeline_runs_a_stage_through_the_platform_contract(tmp_path: Path)
 
 
 def test_graph_normalize_consumes_the_new_pipeline_after_its_vocabulary_grows() -> None:
-    """A forward-looking pin: the model's vocabulary has no cloudresource kind
-    yet, and this test documents exactly what changes when it does."""
+    """The vocabulary has a ``cloud`` kind now, so the model must declare the
+    collector it reads it from — otherwise ordering and convergence cannot be
+    derived from ``consumes`` and buckets land after the model is emitted."""
     from service.recon_pipeline.pipelines.graph_normalize.contract import MANIFEST as GN
 
-    assert "cloud_resource" not in GN.consumes  # P2: wire when a kind exists
+    assert "cloud_resource" in GN.consumes
 
 
 # --------------------------------------------------------------------------- #

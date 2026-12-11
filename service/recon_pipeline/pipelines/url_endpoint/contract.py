@@ -12,10 +12,12 @@ MANIFEST = Manifest(
     asset_types=("URL", "Endpoint", "Parameter", "JavaScript"),
     description=(
         "Historical-URL harvest (Wayback, Common Crawl, urlscan, gau) into a "
-        "canonical union, then endpoint/parameter/JS/finding extraction, then a "
-        "policy-gated live HTTP validation of the candidates that deserve it. "
-        "Discovery stays passive; only the validate stage sends packets, and only "
-        "to in-scope hosts the escalation policy allowed."
+        "canonical union, then endpoint/parameter/JS/finding extraction, then the "
+        "two surface-widening fetches — the JS-bundle crawl (S24) and the "
+        "form/body-parameter crawl — then a policy-gated live HTTP validation of "
+        "the candidates that deserve it. The first two stages read other people's "
+        "archives; jscrawl, forms and validate send packets, each through the "
+        "run's stealth session and only to in-scope hosts."
     ),
     provides=("URL", "Endpoint", "Parameter"),
     consumes=("subdomain_domain_wildcards",),
@@ -23,16 +25,23 @@ MANIFEST = Manifest(
         Stage("passive", "keyless archives + gau -> canonical URL union"),
         Stage("extract", "URLs -> endpoints, parameters, JS, source maps, findings"),
         Stage(
+            "jscrawl",
+            "S24: fetch in-scope JS bundles -> API surface and parameter observations",
+        ),
+        Stage(
+            "forms",
+            "fetch in-scope pages -> form/body parameter observations",
+        ),
+        Stage(
             "validate",
             "policy-gated live HTTP check of URL candidates -> url_validation.jsonl",
         ),
     ),
-    # The pipeline is no longer passive-only: the ``validate`` stage sends real
-    # requests.  Saying so here is what makes the platform's safety checks and the
-    # report honest — a run that validates URLs is an active run, even though the
-    # two stages before it read nothing but other people's archives.  Operators
-    # who want the old behaviour set URL_VALIDATE=off (or ask for stages
-    # ``passive,extract``), and the stage records that it was switched off.
+    # Jscrawl, forms and validate all send real requests, so this is an active
+    # pipeline.  Saying so here is what makes the platform's safety checks and
+    # the report honest.  Operators who want the passive-only behaviour set
+    # URL_JSCRAWL=off / URL_FORMS=off / URL_VALIDATE=off (or ask for stages
+    # ``passive,extract``), and each stage records that it was switched off.
     passive_only=False,
     #: The URLs, endpoints and JS bundles this pipeline found — what the cloud
     #: pipeline harvests bucket names out of, and what the model counts as surface.
@@ -46,28 +55,34 @@ MANIFEST = Manifest(
     #: (Wayback's ``matchType=domain``, Common Crawl's per-domain index, urlscan,
     #: ``gau``), so a second pass asks the same question of the same archive and
     #: gets the same union — the cost of the URL stage is real (94–393 s measured)
-    #: and the answer cannot change.  The stage that will genuinely grow this
-    #: pipeline on a second pass is the **JS crawl (S24)**, which does not exist
-    #: yet; declaring nothing is what makes that a decision rather than a default.
+    #: and the answer cannot change.  The JS crawl and form crawl read the URLs
+    #: that union produced, so they inherit the same property: no new union, no
+    #: new input.  Declaring nothing is what makes that a decision rather than a
+    #: default.
     repeat_stages=(),
 )
 
 
 class UrlEndpointPipeline(BasePipeline):
     def run(self, stage: str, context: RunContext) -> dict[str, Any]:
-        from .main import run_pipeline
+        from .main import _default_js_fetcher, run_pipeline
 
         # The platform's own services are handed to the active stage rather than
         # rebuilt inside it: the scope engine is the run's declared scope (not a
         # fresh ``from_domain``), and the dispatcher is the run's gate, so the URL
         # validation stage is budgeted and audited exactly like every other active
-        # step in the engagement.
+        # step in the engagement.  The JS and form crawls fetch through the same
+        # stealth session, so their pacing, identity and quarantine are the run's
+        # — not a second, unshaped request path.
+        fetcher = _default_js_fetcher(context.stealth)
         summary = run_pipeline(
             context.target,
             stages=[stage],
             scope=context.scope,
             validation_dispatcher=context.dispatcher,
             validation_session=context.stealth,
+            js_fetcher=fetcher,
+            forms_fetcher=fetcher,
         )
         return {
             "ok": bool(summary.ok),

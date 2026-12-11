@@ -1,6 +1,6 @@
 # `graph_normalize` — the asset model
 
-Four pipelines, four vocabularies, four files. This one is the statement of what
+Five pipelines, five vocabularies, five files. This one is the statement of what
 they have to do with each other: it reads their artifacts and normalises every
 row into **one model of typed nodes and edges**, each carrying its provenance,
 its trust class, its **score and band** from the platform's S2 engine, and — when
@@ -11,15 +11,16 @@ one self-describing document holding the nodes, the edges, both contracts and a
 computed integrity check, which is what a downstream consumer (the
 vulnerability-finder engine) is handed instead of a directory of files.
 
-**It does not write to the graph database.** The pre-run Neo4j schema was
-removed on 2026-09-19 — it was designed before any recon run existed, so this
-pipeline's observed output never got to argue with it. `emit` writes files;
-`graph_state.json` is the anchor the replacement schema will be designed from,
-and the platform's `GraphSink` is the seam a future writer goes through. The
-only file that changes then is [`vocabulary.py`](vocabulary.py).
+**It writes files by default; `--push-neo4j` loads the same document into Neo4j.**
+The pre-run Neo4j schema was removed on 2026-09-19 — it was designed before any
+recon run existed — and the replacement is the settled vocabulary in
+[`vocabulary.py`](vocabulary.py), enforced by the whitelist-validated
+`platform/graph/neo4j_backend.py`. `emit` writes the files and `graph_state.json`;
+the optional push merges on canonical identity. The platform's `GraphSink`
+remains the seam for an incremental writer, which is not built.
 
 ```
-collect    names · ports · URL · network artifacts   (files only, no sibling code)
+collect    names · ports · URL · network · cloud artifacts   (files only, no sibling code)
    ↓
 merge      rows → nodes + edges, deduped by identity, trust merged strongest-wins
    ↓
@@ -178,7 +179,7 @@ model inside it is still proven identical.
 
 ## Measured — `qbsco.net`, 2026-09-18
 
-Inputs: all four pipelines had run that morning (names 08:53, ports 09:03, URLs
+Inputs: the four collector pipelines that existed then had run that morning (names 08:53, ports 09:03, URLs
 09:04, networks 09:08). 9 812 rows read, 0 malformed, 0 artifacts missing, and no
 network access at all. The standalone run — collect, merge, score, scope,
 annotate and write the 8.58 MB document — takes **0.8 s** wall clock; the platform
@@ -343,9 +344,11 @@ internet that merely resemble the target.
 
 ## Honest gaps
 
-- **No graph writes.** By design, until a schema is designed from this
-  pipeline's own output. `graph_state.json` is the state a writer would load
-  and the evidence base for that design; nothing consumes it yet.
+- **No incremental graph writes.** `--push-neo4j` bulk-loads the finished
+  document (merge-on-identity through the whitelist-validated backend), and
+  `run_engine.py --from-graph` consumes it. What is still missing is a writer
+  that merges the `publish` stage's per-write offers incrementally; until then
+  `graph_written` stays `false` and the sink journals.
 - **Service nodes carry no scope verdict.** The scope engine asks its question of
   places (a domain, an address, a network), so a `service` node has to be read
   through its `exposes_service` edge to the address that is in or out of scope.
@@ -408,7 +411,7 @@ internet that merely resemble the target.
 ## Running
 
 ```bash
-# canonical (the platform runs it last, because it consumes the other four)
+# canonical (the platform runs it last, because it consumes the other five)
 python -m service.recon_pipeline run -t example.com -p graph_normalize
 
 # standalone, from the repo root
@@ -423,8 +426,8 @@ The standalone run annotates scope from `-t` exactly as the platform runner does
 then says `scope_annotated: 0` rather than leaving the reader to guess.
 
 Settings (all optional, see `settings.py`): `GN_NAMES_DIR`, `GN_PORTS_DIR`,
-`GN_URLS_DIR`, `GN_NETWORKS_DIR` point the readers at another checkout's
-artifacts; `GN_INCLUDE_*` turn a source off; `GN_SCORE_MODEL` turns the scoring
+`GN_URLS_DIR`, `GN_NETWORKS_DIR`, `GN_CLOUD_DIR` point the readers at another
+checkout's artifacts; `GN_INCLUDE_*` turn a source off; `GN_SCORE_MODEL` turns the scoring
 pass off (the model then carries no `score`/`band` at all and the report says
 so); `GN_MAX_SCORE_AUDIT` and `GN_MAX_TOP_SCORED` bound the audit and the
 report's leaderboard; `GN_MAX_NODES`, `GN_MAX_EDGES`, `GN_MAX_EVIDENCE`,
@@ -435,13 +438,12 @@ promote a discovered asset.
 
 ## Where this goes next
 
-1. **The vulnerability-finder engine consumes `graph_state.json`.** Everything it
-   needs is in the one document: what each node is, what it is worth looking at,
-   what it is connected to, and which claims are weak.
-2. **Design the schema from `graph_state.json`** (the pre-run guess was removed
-   2026-09-19 for exactly this reason), then edit `GRAPH_LABELS` /
-   `GRAPH_RELATIONSHIPS` and have a writer feed `context.graph` from the state
-   document; `graph_written` stays `false` until that writer exists.
+1. **One incremental writer.** The vocabulary is settled and both snapshot
+   writers exist; the missing piece is merging `context.graph`'s offers on the
+   way through, so the model is a live graph rather than a bulk load.
+2. **Per-target namespacing.** The document is written to one fixed path, so a
+   multi-domain engagement overwrites its predecessor; a run/engagement directory
+   plus a "latest for target" pointer is the next change.
 3. **Reconcile organisations** (see the gap above) — the one place the model is
    knowingly fragmentary, and the one place a graph would beat a file.
 4. **Diff two runs' models** — the artifacts are deterministic, so the diff is

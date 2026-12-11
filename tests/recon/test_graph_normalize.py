@@ -1409,6 +1409,7 @@ def test_the_manifest_declares_the_siblings_it_consumes() -> None:
         "port_service_host",
         "url_endpoint",
         "asn_cidr",
+        "cloud_resource",
     }
 
 

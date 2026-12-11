@@ -17,8 +17,10 @@ ingested, and how. Verified against `service/scraper/program_scraper.py` and
 
 ## The two tiers
 
-`program_scraper.py` calls the program list **once** and derives both tiers from
-that single response (`_fetch_all_programs`), so a run does not re-list programs:
+`program_scraper.py` derives each tier from a full program-list fetch
+(`_fetch_all_programs`). Each tier method calls it, so an ingestion job currently
+performs the list request twice — once for the high tier and once for the low
+tier — rather than caching one response. The two filters are:
 
 ```
 high_priority_handle_scraping():

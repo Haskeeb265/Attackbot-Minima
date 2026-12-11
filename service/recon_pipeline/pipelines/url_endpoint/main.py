@@ -744,6 +744,8 @@ def main(argv: list[str] | None = None) -> int:
         print("stages, in run order:")
         print("  passive  Wayback / Common Crawl / urlscan / gau -> canonical URLs")
         print("  extract  URLs -> endpoints, parameters, JS, source maps, findings")
+        print("  jscrawl  S24: fetch in-scope JS bundles -> API surface")
+        print("  forms    fetch in-scope pages -> form/body parameter surface")
         print("  validate policy-gated live HTTP check -> url_validation.jsonl")
         return 0
 

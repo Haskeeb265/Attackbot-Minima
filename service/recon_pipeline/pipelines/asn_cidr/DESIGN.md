@@ -1,7 +1,8 @@
 # ASN / CIDR — Pipeline Design & Research
 
-**Status:** lookup + emit **implemented**; per-prefix RDAP sweeps and graph
-writes designed, not built (see *Phases*).
+**Status:** lookup + emit **implemented** (a shipped pipeline); per-prefix RDAP
+sweeps, RIPEstat neighbour expansion and incremental graph writes are not built
+(see *Phases*). The model reaches Neo4j through `graph_normalize --push-neo4j`.
 
 **Problem.** The names pipeline answers "what hosts exist" and the ports
 pipeline answers "what is listening".  Both are bounded by the same input: the
@@ -94,7 +95,7 @@ nothing here scan-authorises.
 | **P1** | Seed expansion (address → origin ASNs → announced prefixes; address → RDAP allocation) + merge + sibling annotation | **built** |
 | **P2** | Emission: `networks.jsonl`, `asns.jsonl`, `scope/discovered{,.annotated}.txt`, `report.json` | **built** |
 | **P3** | Per-prefix RDAP sweep (allocation facts for every announced prefix, not just the seed) | not built — a /22-scale target costs hundreds of RIR queries; wants caching + rate-budget design first |
-| **P4** | Graph writes (`ASN`, `CIDR` nodes, `BELONGS_TO_ASN` / `ANNOUNCED_BY` edges) | not built — the whole recon suite is file-only today |
+| **P4** | Incremental graph writes (`ASN`, `CIDR` nodes, `BELONGS_TO_ASN` / `ANNOUNCED_BY` edges) | not built — the vocabulary and snapshot loader exist, but no pipeline merges per-write offers |
 | **P5** | RIPEstat `asn-neighbours` expansion (peer ASNs as second-order seeds) | not built — unbounded for Tier-1 seeds; needs a scoring pass to be worth it |
 
 ## 5. References

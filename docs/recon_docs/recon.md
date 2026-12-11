@@ -68,13 +68,14 @@ The system supports the following asset taxonomy. Each type has dedicated extrac
 | 17 | Other (primarily ASNs) | BGP/ASN → prefix expansion into CIDR pipeline |
 | 18 | Cross-Asset Correlation Layer | Universal graph + scoring engine that links all of the above |
 
-> **How this maps to the code today.** The graph schema
-> (`service/recon_pipeline/platform/graph/schema.py`) defines a typed label for #1 Domain,
-> #2 Wildcard, #3 URL, #4 CIDR, #5 IP, #6 Source Code (`Repository`), #7–#11
-> (`MobileApp`), #12 Executable (`Binary`), #14 Smart Contract and #17 ASN, plus
-> the artifact types `Endpoint`, `Certificate`, `Secret`, `Technology` and
-> `CloudResource`. **#13 Hardware/IoT and #15 AI Model have no dedicated label** and
-> fall back to `:Other`.
+> **How this maps to the code today.** The shipped schema
+> (`service/recon_pipeline/pipelines/graph_normalize/vocabulary.py`) defines the
+> ten asset kinds the model emits today: Domain, Wildcard, URL, CIDR (network),
+> IP, Service, Parameter, ASN, Organization and CloudResource, plus the four
+> program kinds (Program, ScopeRule, VulnerabilityPolicy, WeaknessClass). The
+> spec's other asset classes — Source Code/Repository, Mobile, Binary, Smart
+> Contract, Technology, Hardware/IoT, AI Model — have no pipeline or label yet;
+> they are post-v1 intent, not inventory.
 >
 > Only #1 Domain/#2 Wildcard (and the `Subdomain` refinement) have real collection
 > logic today (`subdomain_domain_wildcards/`); #5 IP is handled partially and
@@ -83,9 +84,10 @@ The system supports the following asset taxonomy. Each type has dedicated extrac
 > either pipeline writes the graph yet.
 >
 > The v2 extension adds node types this table does not list — `ThirdPartyService`
-> and `FingerprintCluster` ([`recon_v2.md`](recon_v2.md) Appendix A) — and names
-> `Parameter` and `Host` as source outputs without giving them their own labels.
-> None of these exist in `schema.py` because no v2 stage is built.
+> and `FingerprintCluster` ([`recon_v2.md`](recon_v2.md) Appendix A). Those are
+> still absent from the shipped vocabulary because no v2 stage produces them.
+> `Parameter` does now have its own label; a `Host` is represented as a
+> `Domain`.
 
 ---
 
@@ -283,123 +285,77 @@ These scenarios serve both as acceptance tests and as educational walk-throughs 
 
 ## Appendix A — Graph Schema (Neo4j)
 
-**Source:** `service/recon_pipeline/platform/graph/schema.py` · `service/recon_pipeline/platform/graph/repository.py` · `IMPLEMENTATION_PLAN.md` Stage 1 (this appendix is the one part of this spec that **is** implemented — see [Implementation status](IMPLEMENTATION_PLAN.md#implementation-status))
+**Source of truth:** `service/recon_pipeline/pipelines/graph_normalize/vocabulary.py`,
+enforced by `service/recon_pipeline/platform/graph/neo4j_backend.py`.
 
-### Node Labels
+The pre-run schema described in earlier revisions of this appendix
+(`graph/schema.py`, `graph/repository.py`, `graph/client.py`) was removed on
+2026-09-19: it was written before any recon run existed, so its labels were
+guesses. The shipped schema below is the one the observed model produced.
 
-| Constant | Label | Type | Notes |
-|----------|-------|------|-------|
-| `LABEL_ORGANIZATION` | `Organization` | Anchor | Root node for bug bounty programs. Written with `labels=["Organization"]` (no `:Asset` label). |
-| `LABEL_ASSET` | `Asset` | Base | **Every** asset node carries this base label. The identity constraint `(asset_type, canonical_value) IS UNIQUE` lives here. |
-| `LABEL_DOMAIN` | `Domain` | v1 | Domain names (e.g. `api.example.com`). |
-| `LABEL_WILDCARD` | `Wildcard` | v1 | Wildcard domains (e.g. `*.example.com`). |
-| `LABEL_URL` | `URL` | v1 | Full URLs from scope or historical data. |
-| `LABEL_IP` | `IP` | v1 | IPv4/IPv6 addresses. |
-| `LABEL_CIDR` | `CIDR` | v1 | CIDR ranges (e.g. `10.0.0.0/16`). |
-| `LABEL_ENDPOINT` | `Endpoint` | v1 | URL paths as endpoints (e.g. `/api/v1/login`). |
-| `LABEL_CERTIFICATE` | `Certificate` | v1 | TLS/SSL certificates. |
-| `LABEL_SECRET` | `Secret` | v1 | Extracted secrets (API keys, tokens, etc.). |
-| `LABEL_ASN` | `ASN` | v1 | Autonomous System Numbers. |
-| `LABEL_REPOSITORY` | `Repository` | Post-v1 | Source code repositories (GitHub, GitLab, etc.). |
-| `LABEL_BINARY` | `Binary` | Post-v1 | Executables and compiled binaries. |
-| `LABEL_MOBILE_APP` | `MobileApp` | Post-v1 | Mobile applications (Android APK, iOS IPA). |
-| `LABEL_SMART_CONTRACT` | `SmartContract` | Post-v1 | Smart contracts on blockchain. |
-| `LABEL_TECHNOLOGY` | `Technology` | Post-v1 | Detected technologies (frameworks, CMS, etc.). |
-| `LABEL_CLOUD_RESOURCE` | `CloudResource` | Post-v1 | Cloud resources (S3 buckets, Azure blobs, etc.). |
-| `LABEL_SUBDOMAIN` | `Subdomain` | Post-v1 | Optional refinement — subdomain label for mature Domain pipeline. |
-| `LABEL_OTHER` | `Other` | Fallback | Catch-all for unknown/out-of-v1 asset types (e.g. HackerOne `OTHER` scopes). Written with `labels=["Asset", "Other"]`. |
-| `LABEL_WEAKNESSES` | `Weaknesses` | Meta | Reserved for HackerOne weakness metadata. |
-| `LABEL_EXCLUSIONS` | `Exclusions` | Meta | Reserved for HackerOne scope exclusion metadata. |
+### Node kinds (14)
 
-> **Complete for v1, not for v2.** This table matches `graph/schema.py` exactly. The
-> v2 extension defines two further node types (`ThirdPartyService`,
-> `FingerprintCluster`) plus the relationships `SHARES_FINGERPRINT_WITH`,
-> `DEPENDS_ON` and `DANGLING_REFERENCE`, which `schema.py` does **not** have yet —
-> add them with the stages that need them (`recon_v2.md` Appendix A).
+Every asset kind maps to a base `:Asset` label plus one typed label. The four
+program kinds map to their own labels (no `:Asset`).
 
-### Relationship Types
+| Kind | Labels | What it is |
+|---|---|---|
+| `domain` | `Asset`, `Domain` | A canonical hostname |
+| `wildcard` | `Asset`, `Wildcard` | A `*.` declaration or observed wildcard |
+| `ip` | `Asset`, `IP` | A canonical IPv4/IPv6 address |
+| `service` | `Asset`, `Service` | An open `address:port/proto` endpoint |
+| `url` | `Asset`, `URL` | A canonical URL |
+| `parameter` | `Asset`, `Parameter` | A parameter name observed on a URL |
+| `asn` | `Asset`, `ASN` | An autonomous system |
+| `network` | `Asset`, `CIDR` | A CIDR block |
+| `organization` | `Asset`, `Organization` | An ownership/correlation anchor |
+| `cloud` | `Asset`, `CloudResource` | A provider-named bucket/container (`provider:name`) |
+| `program` | `Program` | A bounty program, from PostgreSQL |
+| `scope_rule` | `ScopeRule` | A declared in/out-of-scope asset |
+| `vulnerability_policy` | `VulnerabilityPolicy` | The program's free-text policy |
+| `weakness_class` | `WeaknessClass` | An accepted/ineligible bug class |
 
-| Constant | Type | Semantics |
-|----------|------|-----------|
-| `REL_BELONGS_TO` | `BELONGS_TO` | `(Asset)->(Organization)` — seed ownership. Also used for unknown asset types. |
-| `REL_DERIVED_FROM` | `DERIVED_FROM` | `(URL)->(Domain)` — host pivot from URL scope. |
-| `REL_RESOLVES_TO` | `RESOLVES_TO` | `(Domain)->(IP)` — DNS resolution. |
-| `REL_HAS_CERTIFICATE` | `HAS_CERTIFICATE` | `(Domain)->(Certificate)` — TLS certificate observed on domain. |
-| `REL_EXTRACTED_FROM` | `EXTRACTED_FROM` | `(Asset)->(Repository|Binary|MobileApp)` — artifact source. |
-| `REL_FOUND_IN` | `FOUND_IN` | `(Asset)->(Asset)` — generic correlation for ambiguous relationship types. |
-| `REL_POINTS_TO` | `POINTS_TO` | `(URL|Endpoint)->(Domain)` — target host. |
-| `REL_ISSUED_FOR` | `ISSUED_FOR` | Certificate → Domain subject. |
-| `REL_SHARES_CERTIFICATE_WITH` | `SHARES_CERTIFICATE_WITH` | Domain ↔ Domain sharing a certificate. |
-| `REL_BELONGS_TO_ASN` | `BELONGS_TO_ASN` | `(IP|CIDR)->(ASN)` — network ownership. |
-| `REL_OWNED_BY` | `OWNED_BY` | `(Asset)->(Organization)` — extended ownership. |
-| `REL_RELATED_TO` | `RELATED_TO` | `(Asset)->(Asset)` — cross-program correlation. |
-| `REL_USES_TECHNOLOGY` | `USES_TECHNOLOGY` | `(Asset)->(Technology)` — tech detection. |
-| `REL_HOSTS` | `HOSTS` | `(Asset)->(Asset)` — hosting relationship. |
+### Relationship types (17)
 
-### Node Identity Properties
+Asset layer (12): `resolves_to`, `cname_points_to`, `has_url`,
+`observed_parameter`, `redirects_to`, `wildcard_covers`, `exposes_service`,
+`in_network`, `belongs_to_asn`, `announced_by`, `owned_by`, `hosted_by`.
 
-Every asset node is idempotently `MERGE`d on:
+Program layer (5): `has_scope_rule`, `declares`, `has_policy`, `eligible_class`,
+`ineligible_class`.
 
-| Property | Type | Notes |
-|----------|------|-------|
-| `asset_type` | TEXT | Canonical type string (e.g. `"domain"`, `"ip"`, `"other"`). |
-| `canonical_value` | TEXT | S3-normalized value (lowercase, punycode, trailing-dot stripped, IP canonicalized). |
+An unknown relationship type is refused by the backend, not interpolated into
+Cypher.
 
-**Unique constraint:** `(asset_type, canonical_value) IS UNIQUE` on `:Asset`.
+### Identity and merge semantics
 
-### Node Scoring Properties
+A node id is `kind:identity` (for example `domain:api.example.com`,
+`cloud:aws:acme-assets`). Writers **merge on that id**, so reloading a snapshot
+or replaying a journal upserts rather than duplicates:
 
-| Property | Type | Notes |
-|----------|------|-------|
-| `state` | TEXT | One of `ACTIVE`, `WARM`, `COLD`. |
-| `score` | FLOAT | Final score (0–100). |
-| `state_changed_at` | TIMESTAMPTZ | When the state last changed. |
-| `first_seen_at` | TIMESTAMPTZ | First observation. |
-| `last_seen_at` | TIMESTAMPTZ | Most recent observation. |
-| `content_hash` | TEXT | SHA-256 of raw artifact for dedup. |
-| `score_audit` | JSONB | Serialized S2 ScoreAudit snapshot. |
-| `eligible_for_bounty` | BOOLEAN | From HackerOne scope data. |
-| `severity` | TEXT | From HackerOne max_severity. |
+- `first_seen` is write-once (`coalesce`);
+- `last_seen` ratchets forward (a `CASE` max);
+- every other property is latest-wins.
 
-### Edge Provenance Properties
+### Node properties the model carries
 
-Every relationship carries:
+- identity and vocabulary fields (`id`, `kind`, `identity`, `props`);
+- `score`, `band` and `score_audit` from the platform S2 engine;
+- `scope_state` + `scope_reason` when a scope engine annotated the run;
+- `evidence_state` (`actively_verified`, `historical`, `dead`, `passive`,
+  `unverified`, `needs_review`);
+- trust class and per-observation provenance.
 
-| Property | Type | Notes |
-|----------|------|-------|
-| `source` | TEXT | Pipeline or data source (e.g. `"HackerOne"`, `"crt.sh"`). |
-| `tool` | TEXT | Specific tool/module name. |
-| `observed_at` | TIMESTAMPTZ | When the observation was made. |
-| `confidence` | FLOAT | 0.0–1.0 confidence in this edge. |
-| `signal` | TEXT | (Optional) Signal type for scoring-relevant edges. |
+Edges carry the producer's provenance (`source`, `tool`, `observed_at`,
+`confidence`, and a `signal` where the producer recorded one).
 
-### Organization Properties
+### What is not implemented
 
-| Property | Type | Notes |
-|----------|------|-------|
-| `handle` | TEXT | **Unique** — HackerOne program handle. |
-| `name` | TEXT | (Optional) Human-readable organization name. |
-
-### Indexes & Constraints
-
-| Statement | Target | Purpose |
-|-----------|--------|---------|
-| `UNIQUE CONSTRAINT` | `:Asset(asset_type, canonical_value)` | Canonical identity — idempotency backbone. |
-| `UNIQUE CONSTRAINT` | `:Organization(handle)` | Program anchor uniqueness. |
-| `INDEX` | `:Asset(canonical_value)` | Hot lookup by value alone. |
-| `INDEX` | `:Asset(state)` | State-tier queries. |
-| `INDEX` | `:Asset(score)` | Score-range queries. |
-| `INDEX` | `:Asset(last_seen_at)` | Provenance / re-run safety. |
-| `INDEX` | `:Asset(content_hash)` | In-run evidence dedup. |
-
-### Multi-Label Write Contract
-
-All writes follow the contract defined in `docs/recon_docs/graph_crud_contract.md`:
-
-1. **`labels` is always a list** — never a bare string. Always `["Asset", "Domain"]`, never `"Domain"`.
-2. **Base label first** — `["Asset", "Domain"]` not `["Domain", "Asset"]`.
-3. **Label-set stability** — the same identity must always be written with the identical label set, or `MERGE` breaks idempotency.
-4. **Fallback for unknowns** — unknown asset types use `labels=["Asset", "Other"]` with `BELONGS_TO` for seed ownership.
+- **Incremental writes.** `GraphSink` journals offered writes; the shipped
+  writers are snapshot loaders (`graph_normalize --push-neo4j` and
+  `program_graph.py`).
+- **Versioned migrations.** The vocabulary is code; changing it is a code change
+  plus a reload, not an Alembic-style migration.
 
 **Document Status:** Implementation-ready master specification  
 **Derived from:** Full multi-turn design discussion on recursive graph-backed ASM reconnaissance (July 2026)

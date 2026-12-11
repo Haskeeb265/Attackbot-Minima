@@ -84,6 +84,35 @@ def test_the_file_backend_satisfies_the_protocol(backend: JsonFileBackend) -> No
     assert isinstance(backend, GraphBackend)
 
 
+def test_parameterised_urls_reads_by_edge_not_by_score(tmp_path: Any) -> None:
+    """The edge-aware read returns exactly the URLs the seed can use.
+
+    A high-scoring URL with no parameter edge is not a candidate, and a
+    low-scoring URL *with* one is — which is the whole point: priority alone
+    is a bounded read, and these are the nodes a bounded read loses first.
+    """
+    doc = {
+        "target": "acme.test",
+        "nodes": [
+            {"id": "url:https://acme.test/hot", "kind": "url", "identity": "https://acme.test/hot", "score": 99, "band": "core", "props": {}},
+            {"id": "url:https://acme.test/cool?q=1", "kind": "url", "identity": "https://acme.test/cool?q=1", "score": 1, "band": "low", "props": {}},
+            {"id": "parameter:q", "kind": "parameter", "identity": "q", "score": 40, "props": {}},
+        ],
+        "edges": [
+            {"type": "observed_parameter", "from": "url:https://acme.test/cool?q=1", "to": "parameter:q", "props": {"location": "query"}},
+        ],
+    }
+    path = tmp_path / "graph_state.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    backend = JsonFileBackend(path)
+
+    rows = backend.parameterised_urls()
+
+    assert [row["id"] for row in rows] == ["url:https://acme.test/cool?q=1"]
+    # Score is not a requirement for this read; the filter is the edge.
+    assert backend.top_by_score(kind="url")[0]["id"] == "url:https://acme.test/hot"
+
+
 def test_node_lookup_is_exact_and_misses_are_none(backend: JsonFileBackend) -> None:
     node = backend.node("cloud:gcs:acme-docs")
     assert node is not None

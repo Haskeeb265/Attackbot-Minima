@@ -42,6 +42,7 @@ MANIFEST = Manifest(
         "port_service_host",
         "url_endpoint",
         "asn_cidr",
+        "cloud_resource",
     ),
     stages=(
         Stage("collect", "read every configured sibling artifact"),

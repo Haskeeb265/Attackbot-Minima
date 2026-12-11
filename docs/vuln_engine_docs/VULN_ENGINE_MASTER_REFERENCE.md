@@ -1,7 +1,8 @@
 # The Vuln Engine — Master Reference
 
 > **Status:** current-state reference, written against the code on branch
-> `attackbot/feature/vuln-engine` (revision current as of 2026-10-20, after the
+> `attackbot/feature/vuln-engine` (re-checked against the code on 2026-12-11;
+> the bulk of the text is the 2026-10-20 revision, after the
 > hardening batch (T1–T9), the gap-closure batch, gap-closure batch 2
 > (Appendix F), gap-closure batch 3 (Appendix G: browser subresource
 > gating, oob_fetch blind-SSRF candidates, the stored-XSS two-gate route, the
@@ -34,18 +35,17 @@
 > for each subsystem and each end-to-end flow. It is written to be read
 > front-to-back once, then used as a lookup table.
 >
-> **2026-10-20 doc consolidation.** The engine's documentation is now exactly
-> three files: this master reference (the whole picture),
+> **2026-10-20 doc consolidation.** This master reference (the whole picture),
 > `VULN_ENGINE_ONBOARDING_DEPTH.md` (the teaching deep-dive for a new engineer),
-> and `VULN_ENGINE_RND.md` (the consolidated R&D record: dynamic
-> preconditions, the two-gate resolution, CVE/CAPEC ingestion, and the external
-> review triage). The previously separate `README.md`,
-> `VULN_ENGINE_COMPLETE.md`, the three phase checklists, `progress.md`,
-> `RND_dynamic_preconditions.md`, `TWO_GATE_RESOLUTION_ASSESSMENT.md`,
-> `CVE_ingestion.md` and `EXTERNAL_REVIEW_TRIAGE.md` are absorbed here and
-> there; their text is preserved in git history (commit `6209547` and the
-> commits before/after it). §23 carries the consolidated decision record and
-> §24 the roadmap.
+> and `VULN_ENGINE_RND.md` (the consolidated R&D record: dynamic preconditions,
+> the two-gate resolution, CVE/CAPEC ingestion, and the external review triage)
+> are the three current-state documents. The previously separate `README.md`,
+> the three phase checklists, `progress.md`, `RND_dynamic_preconditions.md`,
+> `TWO_GATE_RESOLUTION_ASSESSMENT.md`, `CVE_ingestion.md` and
+> `EXTERNAL_REVIEW_TRIAGE.md` were absorbed here and there at the time and have
+> since been restored as dated records/working briefs in the same folder; they
+> are not competing current-state descriptions. §23 carries the consolidated
+> decision record and §24 the roadmap.
 
 ---
 
@@ -382,11 +382,11 @@ a newcomer is noted at the end.
 ### `techniques/` — the vuln-class corpus
 
 `techniques/__init__.py` (empty namespace) and `techniques/common.py`
-(shared pure helpers). Eight folders, each `manifest.py` + `hypothesis.py` +
+(shared pure helpers). Ten folders, each `manifest.py` + `hypothesis.py` +
 `probes.py` + `interpret.py` + a thin `__init__.py` adapter:
 
 `command_injection`, `generic_differential`, `idor_differential`, `oob_fetch`,
-`sqli_blind_time`, `xss_dom`, `xss_reflected`, `xss_stored`.
+`sqli_blind_time`, `ssti`, `xss_dom`, `xss_reflected`, `xss_stored`, `xxe`.
 
 ### `policy/` — the only door
 
@@ -2025,8 +2025,8 @@ model. The driver composes them.
 
 The manifest is the identity card. `surfaces()` is the **gate** — the authority
 on which surfaces a technique is actually offered — and it can legitimately
-differ from `preconditions`. **Five of the eight techniques gate differently
-from their manifest** (pinned by `tests/vuln_engine/test_inventory_pins.py`).
+differ from `preconditions`. **Several techniques gate differently from their
+manifest** (pinned by `tests/vuln_engine/test_inventory_pins.py`).
 Since Capability Closure (§12.10) every gate reads the surface's *established*
 `capabilities` set — the declared claim **or** a fact an elicitor measured —
 so a precondition nobody declared is no longer a silent dead arm; `--elicit`
@@ -3961,7 +3961,7 @@ mislead a reader who trusts the label — and what batch 5 and batch 6
 themselves left open is recorded here in the same voice. These are recorded
 here, not hidden, because they bound what the engine can do today:
 
-1. **Graph supplies one of eight capability claims.** Two of eight techniques
+1. **Graph supplies one of eight capability claims.** Two of the ten techniques
    can fire from the recon graph alone; the rest need a claim recon does not yet
    collect, an operator, or `--elicit`. Capability Closure measures **six** of
    the kernel's eight capability strings (`public_param`,
@@ -3974,8 +3974,10 @@ here, not hidden, because they bound what the engine can do today:
    not a technique contract limit. The two-gate prober independently measures
    six capabilities per surface (§19.3 — including `server_stores_input`,
    batch 2 Phase 2), so the closure pass is not the only measurement path.
-2. **No scope lookup by default.** `scope_state` is a caller-supplied callable;
-   with none, `skipped_out_of_scope` is 0.
+2. **The scope lookup is still caller-supplied.** `run_engine.py` passes the
+   run's scope engine (and `--program` loads it from the scraper's tables), so
+   the CLI path filters; a bare library call with `scope_state=None` reports
+   `skipped_out_of_scope: 0` and lets a third-party host through.
 3. **`companions`/`read_back` are always empty** — the stored-surface gap.
    The recon location half of the old item is closed (G3.1: the bundle crawler
    records the position its own strings spell and the observations merge into
@@ -3990,9 +3992,11 @@ here, not hidden, because they bound what the engine can do today:
    execution probes stay on the three positions a navigation can reach — the
    execution grammar that would confirm a header/url XSS is the named
    follow-up (Appendix G's "deliberately left open").
-5. **One param carries one declared capability** (strongest-wins). A surface's
-   `capabilities` set may additionally hold whatever the elicitors measured
-   (§12.10).
+5. **Capabilities are a set; `capability` is the report's strongest.** The graph
+   walk carries every derivable claim in `capabilities` (a `url`-named parameter
+   is both `public_param` and `can_influence_remote_fetch`), and the elicitors
+   may add measured claims (§12.10). `Surface.capability` remains the single
+   strongest value a report prints.
 6. **Service/cloud surfaces are endpoints, not experiments.** The walk now
    reads `service` and `cloud` nodes (T8) and derives their endpoint surfaces,
    but those surfaces carry no parameter, so `with_param()` never offers them
@@ -4116,7 +4120,7 @@ mechanism is a wish.
 |---|---|---|---|
 | 8 | **Folder-is-the-registration** for `techniques/`, `elicit/` (and transitively elicitors) — adding one never requires editing anything outside the folder; deleting one leaves the engine running | A registry you must also edit is two sources of truth; import-time discovery makes the acid test ("adding SSTI must never require edits outside `techniques/ssti/`") literal | `registry.py`, `elicit/registry.py` |
 | 9 | **Manifests are loud.** `postconditions` required; `produces` required and evidence-class-typed; `verification_needs` required, and **must not** be in `produces` | A technique that cannot be chained makes "the chain query returned nothing" a silent wrong answer; a verifier sharing the proposer's class breaks invariant #2 structurally | `TechniqueManifest.validate()` |
-| 10 | **`surfaces()` is the gate; manifest `preconditions` are metadata.** They are allowed to disagree — five of the eight techniques gate differently from their manifest | A loud technique must refuse to spend its probe budget where the world has not shown the precondition it actually needs — one authority, the technique itself | `tests/vuln_engine/test_inventory_pins.py` |
+| 10 | **`surfaces()` is the gate; manifest `preconditions` are metadata.** They are allowed to disagree — several techniques gate differently from their manifest | A loud technique must refuse to spend its probe budget where the world has not shown the precondition it actually needs — one authority, the technique itself | `tests/vuln_engine/test_inventory_pins.py` |
 | 11 | **Hypotheses can be data** (`generic_differential`'s plan table): four pure functions stay code, the *knowledge* is rows, and `eligibility.py` derives the gate from the table with an import-time refuse-to-load | A predicate that is data can be composed, serialized with a digest, and abduced; the comparison is fixed code because the vuln-class knowledge lives in the rows, not the comparator | `techniques/generic_differential/` |
 | 12 | **Plan serialization is canonical** (sorted keys, rounded floats, digest) | The log explains an experiment, not just replays it — mirroring `opinion_digest`'s content addressing | `kernel/plan.py` |
 

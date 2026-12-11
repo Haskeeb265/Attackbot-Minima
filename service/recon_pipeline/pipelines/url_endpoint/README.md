@@ -50,9 +50,12 @@ docker build -t url_endpoint_image \
 passive   Wayback CDX · Common Crawl index · urlscan.io search · gau (Docker)
    ↓      → canonical, in-scope, deduplicated URLs        passive/output/urls.txt
 extract   URLs → endpoints, parameters (with their URLs), JS bundles, source maps
-   ↓      → parameters.jsonl: one row per (url, parameter) observation
-validate  policy-gated live HTTP check of the candidates that deserve it
+   ↓      → parameters.jsonl: one row per (url, location, parameter) observation
 jscrawl   S24: fetch in-scope JS bundles, extract API surface -> js_endpoints.jsonl
+   ↓      → merges JS-derived parameter observations into parameters.jsonl
+forms     fetch in-scope pages, derive form/body parameters
+   ↓      → merges body parameter observations into parameters.jsonl
+validate  policy-gated live HTTP check of the candidates that deserve it
    ↓      → url_validation.jsonl: alive / status / final URL / chain / title /
             content-type / server / tech / timestamp, per URL
 ```
@@ -61,7 +64,9 @@ jscrawl   S24: fetch in-scope JS bundles, extract API surface -> js_endpoints.js
 stored dataset, which is what makes the stage passive in the same sense the names
 stage's crt.sh source is. `extract` is pure local computation.
 
-`validate` is the first stage that sends requests (jscrawl, below, is the second), and it is deliberately last and
+`jscrawl`, `forms` and `validate` send requests to the target. The two crawls
+feed the parameter surface (query, path and body locations) before validation
+asks which archived URLs are still live, and validation is deliberately last and
 separate: an archived URL is **never** treated as live, a historical claim and a
 current measurement travel as two different statements about the same URL, and
 the stage only asks about what passed the scope engine and the platform's
@@ -138,7 +143,7 @@ did not answer" are different facts, and only a source can tell them apart.
 | Flag | Purpose |
 |---|---|
 | `-t, --target` | apex domain (default: `TARGET` from `.env`) |
-| `--stages` | `passive`, `extract`, `jscrawl`, `validate`, or any subset (default: all four) |
+| `--stages` | `passive`, `extract`, `jscrawl`, `forms`, `validate`, or any subset (default: all five) |
 | `--only` / `--skip` | select passive sources (e.g. `--skip gau`) |
 | `--max-urls` | cap the URL union after dedup (`0` = no cap) |
 | `--timeout` | per-source wall-clock budget in seconds (600) |

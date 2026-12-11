@@ -77,6 +77,9 @@ class StealthConfig:
     quarantine_path: Path | None = None
     quarantine_ttl: float = 3600.0
     quarantine_failures: int = 3
+    #: Round-robin egress proxies; empty is direct egress.
+    proxies: tuple[str, ...] = ()
+    proxy_retries: int = 1
     dns_budget: dns_budget_mod.DnsBudget = field(default_factory=dns_budget_mod.DnsBudget)
 
     @classmethod
@@ -95,6 +98,8 @@ class StealthConfig:
             quarantine_path=stealth_settings.QUARANTINE_FILE,
             quarantine_ttl=float(stealth_settings.QUARANTINE_TTL),
             quarantine_failures=stealth_settings.QUARANTINE_FAILURES,
+            proxies=stealth_settings.PROXIES,
+            proxy_retries=stealth_settings.PROXY_RETRIES,
             dns_budget=dns_budget_mod.DnsBudget(
                 names_per_resolver_hour=stealth_settings.DNS_NAMES_PER_RESOLVER_HOUR,
                 qps=stealth_settings.DNS_QPS,
@@ -133,13 +138,16 @@ class Attempt:
     quarantined: str | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "url": self.response.url,
             "status": self.response.status,
             "seconds": round(self.response.seconds, 2),
             "delay": round(self.delay, 2),
             "verdict": self.verdict.to_dict(),
         }
+        if self.response.proxy:
+            payload["egress"] = self.response.proxy
+        return payload
 
 
 class StealthSession:
@@ -169,6 +177,8 @@ class StealthSession:
             self.selection = selection or select_transport(
                 timeout=self.config.timeout,
                 prefer=self.config.transport,
+                proxies=self.config.proxies,
+                proxy_retries=self.config.proxy_retries,
             )
             self.transport = self.selection.transport
         self.quarantine = quarantine or Quarantine(
@@ -332,6 +342,10 @@ class StealthSession:
             "transport": self.selection.transport.capabilities.to_dict(),
             "transport_reason": self.selection.reason,
             "installed": list(self.selection.installed),
+            "egress": {
+                "proxies": len(self.config.proxies),
+                "proxy_retries": self.config.proxy_retries,
+            },
             "identities": {
                 "pool": [profile.name for profile in self.identities.profiles],
                 "pinned": self.config.identity or None,

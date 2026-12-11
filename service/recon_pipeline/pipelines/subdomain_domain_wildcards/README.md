@@ -184,17 +184,16 @@ and no dependence on whatever happens to sit in `output/`** (which is why they c
 run in CI and why a stale artifact cannot make them pass).
 
 ```bash
-python -m pytest tests/recon -q          # the whole recon suite (972 tests)
+python -m pytest tests/recon -q          # the whole recon suite (~1 554 tests)
 ```
 
-`tests/recon/test_repository.py` is deliberately **not** part of that count: it is
-a pre-existing standalone integration *script* for the Neo4j recon graph (it
-imports `neo4j` at module level and defines a `main()`, not test functions), so
-pytest collects it without running it. Run it directly against a live instance:
+`tests/recon/test_graph_neo4j_backend.py` is the live-Neo4j integration test for
+the graph write/read path. It runs hermetically against a fake driver and has a
+live smoke path; start Neo4j before running the live part:
 
 ```bash
 docker compose up -d neo4j
-python tests/recon/test_repository.py
+python -m pytest tests/recon/test_graph_neo4j_backend.py -q
 ```
 
 ## Related

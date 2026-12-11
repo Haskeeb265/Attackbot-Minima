@@ -18,26 +18,26 @@
 
 ## Implementation status
 
-Checked against the code on 2026-09-16. This table — not the stage sections — is
+Checked against the code on 2026-12-11. This table — not the stage sections — is
 what is true about the repository today.
 
 | Stage | Status | Where it lives today |
 |---|---|---|
-| S0 Infrastructure & config | **partial** | `docker-compose.yml` runs PostgreSQL 16 + Neo4j; **no Redis service** and no connectivity smoke test |
-| S1 Graph schema + CRUD + indexing | **built** | `service/recon_pipeline/platform/graph/{schema,repository,client}.py`; verified by `tests/recon/test_repository.py` (script, live Neo4j) |
-| S2 Scoring engine | not started | — |
-| S3 Extraction & normalization | **partial** | hostname canonicalization/validation, provenance merge and source-output parsing in `.../passive/normalize.py`; no artifact/secret extractors and no `content_hash` |
-| S4 Seed ingestion (Postgres → graph) | not started | — |
-| S5 Passive source: crt.sh | **built, standalone** | `.../passive/crtsh.py`, with wildcard detection in `.../passive/wildcard.py`; writes files, not the graph |
-| S6 Passive source: Wayback CDX | **built, standalone** | `.../passive/wayback.py` |
-| S7 End-to-end Domain pipeline (v1 loop) | **partial** | an end-to-end asset pipeline exists — `.../main.py`, running passive → active → permutation and writing a union of live hosts — but it does not touch the graph and has no scoring |
-| S8 Redis hot cache | not started | `REDIS_URL` exists in `config.py`; no client library, no code connects |
-| S9 Queue topology + workers | not started | — |
-| S10 Active dispatcher, rate limiting, recursion gate | **partial** | `.../active/` resolves, brute-forces and recurses with its own bounded limits (validated resolver pool, capped recursion) and now paces that work through the stealth layer's per-host token buckets; there is still no dispatcher, queue-priority or scoring-driven policy gate |
-| S11 Re-scoring, penalty re-verification, pruning | not started | — |
-| S12 Stealth & resilience | **partial (direct mode)** | `service/recon_pipeline/platform/stealth/` — coherent per-host browser identities, pacing with jitter/backoff/`Retry-After`, WAF + challenge detection, persistent quarantine escalating to passive-only, per-resolver DNS volume budgeting, and transports with a capability report. Wired into `.../active/` and `.../permutation/`. **Not built:** proxy pools (D4 defers them), CAPTCHA solving, and Redis-backed shared quarantine (state is a JSON file) |
-| S13 LLM classification | not started | no provider SDK, endpoint or key anywhere in the repo |
-| S14 Observability, DLQ ops, monitoring | not started | each asset-pipeline stage writes its own `report.json`; there is no monitoring or queue-ops surface |
+| S0 Infrastructure & config | **partial** | `docker-compose.yml` runs PostgreSQL 16 + Neo4j; **no Redis service** (the cache/queue modules degrade cleanly) and no connectivity smoke test |
+| S1 Graph schema + CRUD + indexing | **built (rebuilt)** | the pre-run `schema.py`/`repository.py` were removed; the settled vocabulary (`pipelines/graph_normalize/vocabulary.py`) drives the asset loader (`--push-neo4j` via `platform/graph/neo4j_backend.py`) and the program layer (`platform/graph/program_graph.py`), both merge-on-identity and whitelist-validated |
+| S2 Scoring engine | **built** | `service/recon_pipeline/platform/scoring.py` — composed evidence score, penalties, band, per-score audit |
+| S3 Extraction & normalization | **partial** | canonicalization/validation in `.../passive/normalize.py` plus per-pipeline extractors (`url_endpoint/extract.py`, `jscrawl.py`, `forms.py`); no secret/artifact extractors and no `content_hash` |
+| S4 Seed ingestion (Postgres → graph) | **built** | `platform/programs.py` loads declared scope for a run; `platform/graph/program_graph.py` writes Program/ScopeRule/VulnerabilityPolicy/WeaknessClass into Neo4j |
+| S5 Passive source: crt.sh | **built** | `.../passive/crtsh.py`, with wildcard detection in `.../passive/wildcard.py` |
+| S6 Passive source: Wayback CDX | **built** | `.../passive/wayback.py` |
+| S7 End-to-end Domain pipeline (v1 loop) | **built** | `.../main.py` runs passive → active → permutation → scored union; `graph_normalize` turns the union into the graph model |
+| S8 Redis hot cache | **built (producer side)** | `platform/cache.py` — hot scores and membership, with `available=False` degrade when Redis is down |
+| S9 Queue topology + workers | **partial** | `platform/queueing.py` has streams, consumer group, spool and DLQ; no long-running worker pool drains them |
+| S10 Active dispatcher, rate limiting, recursion gate | **built** | `platform/dispatch.py` + `escalation.py` — ALLOW/DEFER/DENY, deny-by-default, per-host/run budgets, audited decisions; the active stages pace through the stealth session |
+| S11 Re-scoring, penalty re-verification, pruning | **built** | `platform/lifecycle.py` — re-score, prune-after-N-runs to an archive, appear/disappear diffs |
+| S12 Stealth & resilience | **built (direct + static proxy pool)** | `platform/stealth/` — identities, pacing/jitter/backoff/`Retry-After`, WAF + challenge detection, quarantine escalating to passive-only, per-resolver DNS budget, and a configurable proxy pool (`STEALTH_PROXIES`) with per-request rotation and retry. **Not built:** managed proxy procurement/health scoring, CAPTCHA solving, Redis-backed shared quarantine (state is a JSON file) |
+| S13 LLM classification | **built, key-gated** | `platform/enrich.py`; no key means `available=False` and "no opinion", never silence or a crash |
+| S14 Observability, DLQ ops, monitoring | **partial** | `platform/observability.py` — run registry, gate metrics, degradation summary, DLQ surface; no alerting sinks |
 
 **Exists outside this plan's numbering:** the `subdomain_domain_wildcards` asset
 pipeline (`passive/`, `active/`, `permutation/` + orchestrator) and two of the
@@ -177,18 +177,23 @@ service/recon_pipeline/
 
 ```
 service/recon_pipeline/
-  graph/schema.py           # BUILT (labels, constraints, indexes — Python, not .cypher)
-  graph/repository.py       # BUILT (Neo4jRepository: the CRUD layer, class not free functions)
-  graph/client.py           # BUILT (driver + verify())
-  asset_pipelines/config.py # BUILT (TARGET)
-  asset_pipelines/subdomain_domain_wildcards/
-    passive/normalize.py    # BUILT (S3's hostname canonicalization/validation + provenance)
-    passive/wildcard.py     # BUILT (S5's wildcard detection, reused by two other stages)
-    passive/crtsh.py        # BUILT (S5)   ·  passive/wayback.py  # BUILT (S6)
-    passive/sources.py      # BUILT (source registry + 7 sources)
-    active/                 # BUILT (S10's resolution/bruteforce/recursion, without the gate)
-    permutation/            # BUILT (S16's permutation generator)
-    main.py                 # BUILT (S7-shaped end-to-end runner, writing files)
+  platform/                 # BUILT (contract, registry, runner, scoring, scope,
+                            #   dispatch, receipt, convergence, cache, queue,
+                            #   lifecycle, enrich, observability, stealth)
+  platform/graph/
+    vocabulary.py           # the settled graph schema lives in
+                            #   pipelines/graph_normalize/vocabulary.py
+    neo4j_backend.py        # BUILT (asset snapshot + read backend)
+    program_graph.py        # BUILT (scraper program layer)
+    reader.py / tools.py    # BUILT (read seam used by the vuln engine)
+    ingest.py               # BUILT (journaling sink; incremental writer pending)
+  pipelines/
+    subdomain_domain_wildcards/  # passive + active + permutation
+    port_service_host/           # seeds, passive intel, classify, scan ladder
+    url_endpoint/                # passive, extract, jscrawl, forms, validate
+    asn_cidr/                    # RIPEstat + RDAP expansion
+    cloud_resource/              # buckets, dangling refs, takeover detector
+    graph_normalize/             # the asset model + graph_state.json handoff
 ```
 
 ---
@@ -432,7 +437,7 @@ service/recon_pipeline/
 
 - **Transport adapter — built at `service/recon_pipeline/platform/stealth/transport.py`.** `Transport.send(request, identity) -> Response` with `RequestsTransport` (ordered headers, keep-alive, honest `tls_impersonation: false`) and `CurlCffiTransport` (full ClientHello + HTTP/2 + order, optional dependency), plus `select_transport()` which reports what ran and why. `ProxyTransport` remains the designed extension point for residential/datacenter pools (D4).
 - **CAPTCHA/challenge detection — built at `service/recon_pipeline/platform/stealth/detect.py`.** Status codes (429/403), WAF header fingerprints (a data table covering Cloudflare, Akamai, Imperva, DataDome, PerimeterX, Fastly, CloudFront, F5, FortiWeb, …), strong challenge-page markers vs. weak words, body-size bounds, and `Retry-After` in both RFC 9110 forms. Evidence-gated by design: a challenge requires a challenge-specific marker; a bare 403 is a finding, not a block. On a served challenge the host is quarantined immediately; repeated denials need several incidents; a WAF blocking several hosts degrades the run to passive-only (`quarantine.py`).
-- **Traffic shaping.** Partially built (2026-09-16): identity-coherent header *contents* and real browser header *order* are handled by the `requests` transport, TLS ClientHello impersonation through the `httpx -tlsi` path (verified to produce the real Chrome JA4), and `curl_cffi` is implemented as an optional full-stack transport (not installed in this tree — the run report says so). What remains deferred with the proxies: HTTP/2 frame-level fingerprint shaping outside `curl_cffi`, and proxy/IP rotation. Evidence and captures: `service/recon_pipeline/platform/stealth/README.md`.
+- **Traffic shaping.** Built (2026-12-11): identity-coherent header *contents* and real browser header *order* are handled by the `requests` transport, TLS ClientHello impersonation through the `httpx -tlsi` path (verified to produce the real Chrome JA4), and `curl_cffi` is implemented as an optional full-stack transport (not installed in this tree — the run report says so). Egress diversity is a configured static proxy pool (`STEALTH_PROXIES` / `STEALTH_PROXY_FILE`) rotated per request with bounded retries. What remains deferred: HTTP/2 frame-level fingerprint shaping outside `curl_cffi`, managed proxy procurement/health/geo selection, and CAPTCHA solving. Evidence and captures: `service/recon_pipeline/platform/stealth/README.md`.
 - **Quarantine state.** Lives in Redis (`quarantine:{source}` TTL); the S10 dispatcher consults it before enqueueing. Trade-off: Redis-based (shared across workers, simple) vs. DB-backed (durable, slower) — Redis.
 
 ---

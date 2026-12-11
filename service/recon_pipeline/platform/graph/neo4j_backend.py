@@ -318,6 +318,35 @@ class Neo4jBackend:
         )
         return [_node_from_record(row["n"]) for row in rows]
 
+    def parameterised_urls(
+        self,
+        *,
+        limit: int = 2000,
+        min_score: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """URL nodes with at least one outgoing ``observed_parameter`` edge.
+
+        The edge-aware counterpart of :meth:`top_by_score` (see the file
+        backend's docstring for why the seed needs it): the priority read is
+        bounded, and a parameterised URL outside that bound would never be
+        walked. The relationship name comes from the settled vocabulary, never
+        from a string built at the call site.
+        """
+        rel = _rel_type_for("observed_parameter")
+        rows = self._run(
+            f"""
+            MATCH (n:Asset)-[:{rel}]->(:Asset)
+            WHERE n.kind = 'url'
+              AND ($min_score IS NULL OR coalesce(n.score, 0) >= $min_score)
+            RETURN DISTINCT n
+            ORDER BY coalesce(n.score, -1) DESC, n.id
+            LIMIT $limit
+            """,
+            min_score=min_score,
+            limit=max(1, int(limit)),
+        )
+        return [_node_from_record(row["n"]) for row in rows]
+
     def search(self, query: str, *, limit: int = 20) -> list[dict[str, Any]]:
         q = query.lower().strip()
         if not q:

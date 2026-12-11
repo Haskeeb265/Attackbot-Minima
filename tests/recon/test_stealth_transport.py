@@ -17,6 +17,7 @@ from service.recon_pipeline.platform.stealth.transport import (
     CURL_CFFI,
     REQUESTS,
     CurlCffiTransport,
+    ProxyPool,
     Request,
     RequestsTransport,
     Response,
@@ -401,6 +402,101 @@ def test_requests_send_translates_a_network_failure_into_a_response(fake_request
     assert response.status is None
     assert "TimeoutError" in response.error
     assert response.transport == REQUESTS
+
+
+# --------------------------------------------------------------------------- #
+# egress diversity: a proxy pool is what keeps an IP block from ending a run
+# --------------------------------------------------------------------------- #
+
+
+def test_proxy_pool_rotates_and_degrades_to_direct_egress() -> None:
+    pool = ProxyPool(("http://p1:8080", "http://p2:8080"))
+    assert pool.attempts(0) == ["http://p1:8080"]
+    assert pool.attempts(0) == ["http://p2:8080"]
+    # A retry window is the next consecutive proxies, not a repeat of the first.
+    assert pool.attempts(1) == ["http://p1:8080", "http://p2:8080"]
+    # Empty pool is the ordinary direct-egress case, never an error.
+    assert ProxyPool().attempts(5) == [None]
+
+
+def test_requests_transport_rotates_the_configured_egress(fake_requests_sessions) -> None:
+    transport = RequestsTransport(
+        timeout=1.0,
+        proxies=("http://p1:8080", "http://p2:8080"),
+    )
+
+    first = transport.send(Request(method="GET", url="https://a.example/one"))
+    second = transport.send(Request(method="GET", url="https://a.example/two"))
+
+    calls = [call[2]["proxies"] for call in fake_requests_sessions.sessions[0].calls]
+    assert calls == [
+        {"http": "http://p1:8080", "https": "http://p1:8080"},
+        {"http": "http://p2:8080", "https": "http://p2:8080"},
+    ]
+    assert first.proxy == "http://p1:8080"
+    assert second.proxy == "http://p2:8080"
+
+
+def test_requests_transport_uses_direct_egress_when_no_pool_is_configured(
+    fake_requests_sessions,
+) -> None:
+    transport = RequestsTransport(timeout=1.0)
+
+    response = transport.send(Request(method="GET", url="https://a.example/"))
+
+    assert fake_requests_sessions.sessions[0].calls[0][2]["proxies"] is None
+    assert response.proxy == ""
+
+
+def test_a_failed_egress_is_retried_on_the_next_proxy(fake_requests_sessions) -> None:
+    fake_requests_sessions.state["raises"] = ConnectionError("egress refused")
+    transport = RequestsTransport(
+        timeout=1.0,
+        proxies=("http://p1:8080", "http://p2:8080"),
+        proxy_retries=1,
+    )
+
+    response = transport.send(Request(method="GET", url="https://a.example/"))
+
+    proxies = [call[2]["proxies"] for call in fake_requests_sessions.sessions[0].calls]
+    assert len(proxies) == 2  # one attempt per egress, then the failure is reported
+    assert proxies[0]["https"] == "http://p1:8080"
+    assert proxies[1]["https"] == "http://p2:8080"
+    assert response.ok is False
+    assert response.proxy == "http://p2:8080"
+
+
+def test_a_proxy_auth_challenge_moves_to_the_next_egress(fake_requests_sessions) -> None:
+    fake_requests_sessions.state["response"] = FakeRequestsResponse(status_code=407)
+    transport = RequestsTransport(
+        timeout=1.0,
+        proxies=("http://p1:8080", "http://p2:8080"),
+        proxy_retries=1,
+    )
+
+    response = transport.send(Request(method="GET", url="https://a.example/"))
+
+    assert len(fake_requests_sessions.sessions[0].calls) == 2
+    assert response.status == 407
+    assert response.proxy == "http://p2:8080"
+    assert "407" in response.error
+
+
+def test_capabilities_report_the_configured_egress_count() -> None:
+    assert RequestsTransport(proxies=("http://p1:8080",)).capabilities.proxies == 1
+    assert RequestsTransport().capabilities.to_dict()["proxies"] == 0
+
+
+def test_curl_cffi_session_carries_the_selected_egress(fake_curl) -> None:
+    transport = CurlCffiTransport(timeout=1.0, proxies=("http://p1:8080",))
+
+    transport.send(Request(method="GET", url="https://a.example/"))
+
+    assert fake_curl.sessions[0].kwargs["proxies"] == {
+        "http": "http://p1:8080",
+        "https": "http://p1:8080",
+    }
+    assert transport.capabilities.proxies == 1
 
 
 def test_requests_transport_closes_sessions_even_when_one_refuses(fake_requests_sessions) -> None:

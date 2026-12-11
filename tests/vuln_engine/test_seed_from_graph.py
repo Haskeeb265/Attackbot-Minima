@@ -100,6 +100,58 @@ def test_out_of_scope_and_needs_review_are_filtered_and_counted(tmp_path: Path) 
     assert derived.report["skipped_needs_review"] == 1
 
 
+def test_a_parameterised_url_outside_the_score_read_is_still_walked(tmp_path: Path) -> None:
+    """The whole-surface read: priority is capped, the candidate set is not.
+
+    Three high-scored URLs without parameters fill a limit of two in the
+    priority read; the one URL that actually carries a parameter sits below
+    them. Without the edge-aware read its surface can never exist, whatever the
+    surface cap says — fairness cannot help what the read never returned.
+    """
+
+    def node(node_id: str, score: int) -> dict:
+        return {
+            "id": node_id,
+            "kind": "url",
+            "identity": node_id.split(":", 1)[1],
+            "score": score,
+            "band": "high",
+            "trust": "observed",
+            "props": {},
+        }
+
+    low = "url:https://www.acme.test/contact?email=x"
+    document = {
+        "target": "acme.test",
+        "nodes": [
+            node("url:https://www.acme.test/a", 99),
+            node("url:https://www.acme.test/b", 98),
+            node("url:https://www.acme.test/c", 97),
+            node(low, 3),
+            {"id": "parameter:email", "kind": "parameter", "identity": "email", "score": 40},
+        ],
+        "edges": [
+            {
+                "type": "observed_parameter",
+                "from": low,
+                "to": "parameter:email",
+                "props": {"location": "query", "kind": "form"},
+            }
+        ],
+    }
+    path = tmp_path / "graph_state.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    derived = derive_surfaces(JsonFileBackend(path), url_limit=2)
+
+    assert ("https://www.acme.test/contact?email=x", "email") in {
+        (surface.url, surface.param) for surface in derived.surfaces
+    }
+    assert derived.report["urls_capped"] is True
+    assert derived.report["urls_from_parameterised_read"] == 1
+    assert derived.report["urls_read"] == 3
+
+
 def test_the_cap_marks_the_result_truncated(tmp_path: Path) -> None:
     derived = derive_surfaces(_backend(tmp_path), max_surfaces=2)
 

@@ -18,7 +18,7 @@ below is the intended design — file an update to whichever is wrong.
 | run the ASN/CIDR network-ownership pipeline | [`../service/recon_pipeline/pipelines/asn_cidr/README.md`](../service/recon_pipeline/pipelines/asn_cidr/README.md) |
 | run the storage-bucket discovery pipeline (S3 / Azure / GCS) | [`../service/recon_pipeline/pipelines/cloud_resource/README.md`](../service/recon_pipeline/pipelines/cloud_resource/README.md) |
 | understand the convergence loop (rounds, the frontier, why it stops) | [`../service/recon_pipeline/README.md`](../service/recon_pipeline/README.md) § *Converging* — which pipelines may repeat and the evidence for each, the stop verdicts, and why caps outrank "exhausted" |
-| understand the asset model (from the collector pipelines) | [`../service/recon_pipeline/pipelines/graph_normalize/README.md`](../service/recon_pipeline/pipelines/graph_normalize/README.md) — the vocabulary, the trust classes, the score on every node, `graph_state.json` (the handoff document for the vulnerability finder), the provisional graph mapping, and why it writes no database rows yet |
+| understand the asset model (from the collector pipelines) | [`../service/recon_pipeline/pipelines/graph_normalize/README.md`](../service/recon_pipeline/pipelines/graph_normalize/README.md) — the vocabulary, the trust classes, the score on every node, `graph_state.json` (the handoff document the vuln engine consumes), and the Neo4j snapshot path (`--push-neo4j`) |
 | understand how active traffic is shaped, and why (stealth, spec §5.1) | [`../service/recon_pipeline/platform/stealth/README.md`](../service/recon_pipeline/platform/stealth/README.md) — what detectors measure, live-capture evidence, design, knobs, measured cost, and the not-built list |
 | understand what the whole system is meant to become | [`recon_docs/recon.md`](recon_docs/recon.md) + [`recon_docs/recon_v2.md`](recon_docs/recon_v2.md) |
 | know what is built versus planned | the status section in [`recon_docs/IMPLEMENTATION_PLAN.md`](recon_docs/IMPLEMENTATION_PLAN.md) and [`recon_docs/IMPLEMENTATION_PLAN_V2.md`](recon_docs/IMPLEMENTATION_PLAN_V2.md) |
@@ -69,9 +69,11 @@ v1 pair first.
 
 ### `vuln_engine_docs/` — the vulnerability engine
 
-Exactly three documents (consolidated 2026-10-20; all previously separate
-current-state, phase-checklist, progress-log and R&D files were absorbed and
-are preserved in git history):
+Three core documents (consolidated 2026-10-20). The folder also keeps dated
+records and working briefs — the three phase checklists, `progress.md`,
+`CVE_ingestion.md`, `CATALOG_TRIAGE.md`, `EXTERNAL_REVIEW_TRIAGE.md`, the R&D
+notes, `RECON_GAP_ANALYSIS.md`, `GLM_FIX_BRIEF.md` and the two-gate assessment.
+Read the three below first; the rest are evidence or history.
 
 | Document | Role |
 |---|---|

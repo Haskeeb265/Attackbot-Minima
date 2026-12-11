@@ -20,27 +20,28 @@ numbering and conventions of the base plan.
 
 ## Implementation status
 
-Checked against the code on 2026-09-16. **No stage in this plan is built**, except
-that S16's *techniques* were implemented ahead of the plan — as a standalone asset
-pipeline rather than as a graph-writing source:
+Checked against the code on 2026-12-11. Stages are shipped as asset pipelines
+(files) and reach the graph through `graph_normalize`; the program layer is
+written separately from PostgreSQL.
 
 | Stage | Status | Notes |
 |---|---|---|
-| S15 Scope Engine | not started | the safety chokepoint of the whole v2 design; nothing depends on it yet because no v2 source exists |
-| S16 DNS-brute + resolver sweep | **partial — built elsewhere** | resolution, wordlist bruteforce, bounded recursion and permutation all exist in `.../subdomain_domain_wildcards/active/` and `/permutation/`; the resolver pool is **validated per run** (positive answer + NXDOMAIN for `.invalid`), which supersedes this stage's "static 3-5 resolver list" proposal; none of it writes candidates to the graph |
-| S17 Alt CT / aggregator APIs | not started | — |
-| S18 ASN / BGP pivot | not started | — |
+| S15 Scope Engine | **built** | `platform/scope.py` — `in_scope` / `needs_review` / `out_of_scope`, declared vs discovered, deny-by-default at the dispatcher and in graph seeding |
+| S16 DNS-brute + resolver sweep | **built** | resolution, wordlist bruteforce, bounded recursion and permutation in `.../subdomain_domain_wildcards/active/` and `/permutation/`; the resolver pool is validated per run (positive answer + NXDOMAIN for `.invalid`) |
+| S17 Alt CT / aggregator APIs | **partial** | individual sources exist in `.../passive/` (crt.sh, Wayback, Common Crawl, urlscan); no unified aggregator-adapter set |
+| S18 ASN / BGP pivot | **built** | `pipelines/asn_cidr/` — RIPEstat + RDAP expansion to ASNs/CIDRs, discovery only |
 | S19 Reverse WHOIS pivot | not started | — |
-| S20 Fingerprint clustering | not started | — |
+| S20 Fingerprint clustering | not started | no certificate/favicon/JARM clustering layer |
 | S21 Code-host dorking | not started | — |
-| S22 Cloud bucket enumeration | not started | — |
+| S22 Cloud bucket enumeration | **built** | `pipelines/cloud_resource/` — S3/Azure/GCS probes classified open / auth_required / dangling / absent |
 | S23 Mobile app teardown | not started | — |
-| S24 JS bundle crawl | not started | — |
-| S25 SaaS footprint + takeover detector | not started | the asset pipeline *collects* CNAME records (`active/output/records.*`), which is the raw material a takeover detector needs, but no detector exists |
+| S24 JS bundle crawl | **built and wired** | `pipelines/url_endpoint/jscrawl.py`; `jscrawl` is now a declared stage of the canonical `url_endpoint` pipeline |
+| S25 SaaS footprint + takeover detector | **partial** | the takeover detector is built (`pipelines/cloud_resource/takeover.py`, policy-gated, fingerprint-matched); SaaS footprint enumeration is not |
 | S26 Content discovery | not started | — |
 
-The built pipeline this exception refers to is documented in
-[the pipeline README](../../service/recon_pipeline/pipelines/subdomain_domain_wildcards/README.md).
+Pipeline documentation lives under `service/recon_pipeline/pipelines/` — one
+README per shipped pipeline (`asn_cidr/`, `cloud_resource/`, `graph_normalize/`,
+`port_service_host/`, `subdomain_domain_wildcards/`, `url_endpoint/`).
 
 ---
 

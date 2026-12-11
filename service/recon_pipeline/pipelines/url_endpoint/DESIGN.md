@@ -1,7 +1,8 @@
 # URLs / Endpoints — Design & Research
 
-**Status:** passive + extract **implemented**; light-active crawl and graph writes
-designed, not built (see *Phases*).
+**Status:** passive, extract, validate, jscrawl (S24) and forms **implemented** —
+all five are declared stages of the canonical pipeline. The katana light-active
+route crawl and incremental graph writes are not built (see *Phases*).
 
 **Problem.** The names pipeline answers "what hosts exist" and the ports pipeline
 answers "what is listening". Neither answers the question a web attacker asks
@@ -114,8 +115,8 @@ a guessed script.
 |---|---|---|
 | **P1** | Keyless passive harvest (Wayback, Common Crawl, urlscan) + `gau` + canonical union | **built** |
 | **P2** | Extraction: endpoints, parameters, JS, source maps, findings | **built** |
-| **P3** | Light-active crawl of confirmed hosts (`katana`) for additional routes | not built — needs the S10 dispatcher/stealth chokepoint |
-| **P4** | Graph writes (`URL`, `Endpoint` nodes with provenance) | not built — the whole recon suite is file-only today |
+| **P3** | Light-active crawl of confirmed hosts (`katana`) for additional routes | not built — needs the S10 dispatcher/stealth chokepoint (the JS and form crawls now use it, so the seam exists) |
+| **P4** | Incremental graph writes (`URL`, `Endpoint` nodes with provenance) | not built — `graph_normalize` emits the model and `--push-neo4j` bulk-loads it, but no pipeline merges per-write offers
 | **P5** | urlscan pagination and multi-index Common Crawl sweeps | not built |
 
 ## 6. References

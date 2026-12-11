@@ -1,11 +1,16 @@
 # Recon Pipeline v2 — Maximizing Attack Surface (Scope-Bound)
 
-**Base:** [`recon_flow.md`](recon_flow.md) (Attackbot_v2, S0–S14 — the v1 diagrams carry a per-component `Status` column; the stealth layer, S12, is partially built in direct mode — see [`../../service/recon_pipeline/platform/stealth/README.md`](../../service/recon_pipeline/platform/stealth/README.md) — and almost everything else in both sets is unbuilt)
+**Base:** [`recon_flow.md`](recon_flow.md) (Attackbot_v2, S0–S14). The diagrams are
+the intended flow; the per-stage implementation status is in
+[`IMPLEMENTATION_PLAN_V2.md`](IMPLEMENTATION_PLAN_V2.md#implementation-status).
 
-> **Status: intent, not inventory.** The Scope Engine and every v2 source in these
-> diagrams are unbuilt. `pipeline/scope.py` and the other module names here are
-> proposed locations. See
-> [`IMPLEMENTATION_PLAN_V2.md`](IMPLEMENTATION_PLAN_V2.md#implementation-status).
+> **Status: intent, not inventory.** These diagrams still use proposed module
+> names, and some are not the shipped paths. Since this document was written,
+> the Scope Engine (S15) and several v2 sources have shipped as real pipelines:
+> S16 (brute/permutation), S18 (`asn_cidr`), S22 (`cloud_resource`), S24
+> (`url_endpoint/jscrawl`) and the S25 takeover detector
+> (`cloud_resource/takeover.py`). S17 is partial (individual sources), and S19,
+> S20, S21, S23, S26 are not built. The code is the source of truth.
 **Goal of this revision:** add the passive OSINT source classes that most bug-bounty programs
 explicitly *permit* and that materially widen discovered surface — **without** turning the
 pipeline into an out-of-scope scanner. Every new source is a **passive/OSINT node feeding S3**,

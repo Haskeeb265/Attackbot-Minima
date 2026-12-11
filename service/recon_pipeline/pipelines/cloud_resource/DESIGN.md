@@ -18,7 +18,7 @@ it adds:
 |---|---|
 | **Best-fed seeds in the tree** | `url_endpoint` harvested 291 k URLs (hackerone.com) including JS bundle URLs — bucket names appear verbatim in JS. `records.jsonl` carries CNAME answers nobody interprets (a `<name>.s3.amazonaws.com` CNAME *is* a bucket claim). `live_hosts.txt` / `endpoints.txt` give brand tokens for name derivation. |
 | **A real passive AND active phase** | Passive: harvest + derive candidate names from sibling artifacts — zero network. Active: provider existence probes against **provider** endpoints (never the target's own infrastructure). |
-| **Closes a loop a sibling left open** | `graph_normalize` defines no `cloudresource` kind (0 mentions); the S25 takeover detector needs dangling-bucket facts as raw material; `records.jsonl` CNAMEs already point at provider hosts no pipeline reads. |
+| **Closes a loop a sibling left open** | the S25 takeover detector needs dangling-bucket facts as raw material; `records.jsonl` CNAMEs already point at provider hosts no other pipeline reads. `graph_normalize` now has a `cloud` kind, consumes this pipeline, and carries `cname_points_to` edges into `graph_state.json`. |
 | **Keyless** | All three provider probes are unauthenticated HTTP GETs to the provider. No API keys, no Docker image, no tools. |
 
 Not chosen this round: **Certificate clustering (S20)** — highest raw value, but
@@ -184,9 +184,9 @@ artifacts produce byte-identical outputs (tested).
   the container name, which no sibling artifact carries in P1 (CNAMEs point at
   account-shaped hosts; URLs sometimes at `/container/` paths — kept as
   evidence, not split).
-- **No graph writes** — file-only like every sibling today; the schema's
-  `LABEL_CLOUD_RESOURCE` stays empty until the schema finalizes (the standing
-  platform-wide decision).
+- **No *incremental* graph writes** — the collector is file-only; the model's
+  `cloud` nodes and `cname_points_to` edges reach Neo4j through
+  `graph_normalize --push-neo4j`.
 
 ## 8. Phases
 
@@ -194,7 +194,7 @@ artifacts produce byte-identical outputs (tested).
   extraction, brand × name-shape derivation, existence matrix, dangling set.
 - **P2:** S3 region chase on 301/400, fourth/fifth providers, wordlist-mode
   derivation with a request budget, Azure account/container splitting,
-  `graph_normalize` kind + edges (`stored_in`, `points_to`).
+  `graph_normalize` edges (`stored_in`, `points_to`) beyond the shipped `cname_points_to`.
 - **P3:** takeover handoff to S25 (dangling.jsonl is already its shape),
   per-bucket permission probing behind an explicit operator flag.
 

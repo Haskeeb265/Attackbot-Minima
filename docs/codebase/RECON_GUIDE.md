@@ -29,9 +29,9 @@ flowchart LR
         disc --> val --> model
     end
 
-    subgraph later["Downstream — not built"]
-        engine["Vulnerability-finder engine<br/>nuclei, takeover verify, secret scan"]
-        report["Findings / reports"]
+    subgraph later["Downstream — the vuln engine (built)"]
+        engine["Vulnerability engine<br/>scope-gated techniques over<br/>graph-derived surfaces"]
+        report["Evidence-backed findings / reports"]
         engine --> report
     end
 
@@ -313,7 +313,7 @@ flowchart TD
     matrix --> buckets["buckets.jsonl<br/>open, auth_required, exists_other_region"]
     matrix --> dangling["dangling.jsonl<br/>a name the target's DNS claims,<br/>the provider says is absent"]
     matrix --> unavailable["unavailable -> ok: false<br/>the run fails honestly"]
-    dangling -.->|"raw material"| s25["S25 takeover detector<br/>not built"]
+    dangling -.->|"raw material"| s25["S25 takeover detector<br/>built: cloud_resource/takeover.py"]
 ```
 
 The verdict matrix has two traps the code names explicitly, because both produce
@@ -325,14 +325,16 @@ false confidence:
   On `qbsco.net`: 2 open, 39 `auth_required`, 215 dangling, 1 `unavailable`.
 
 And the headline from that run bounds its recall honestly: **zero candidates came
-from the siblings** — every one was a derived brand shape, which is exactly what a
-missing JS crawl (S24) would have supplied.
+from the siblings** — every one was a derived brand shape, which is exactly what
+the JS crawl (S24) would have supplied. S24 has since been built and is now a
+declared stage of the canonical `url_endpoint` pipeline, so a fresh run harvests
+candidates from JS bundles too.
 
 ### 4.6 The model — `graph_normalize`
 
 The only pipeline that answers *what do the others have to do with each other*. It
-reads artifacts, never re-runs a collector, and writes no database rows (the schema
-is not final).
+reads all five collectors' artifacts, never re-runs a collector, emits files by
+default, and loads the same document into Neo4j when asked (`--push-neo4j`).
 
 ```mermaid
 flowchart LR
@@ -340,7 +342,7 @@ flowchart LR
     ports["ports artifacts"] --> collect
     urls["urls artifacts"] --> collect
     asn["asn artifacts"] --> collect
-    cloud["cloud buckets<br/>NOT consumed yet (vocabulary has no kind)"]
+    cloud["cloud buckets + dangling refs"] --> collect
     collect["collect"] --> merge["merge<br/>typed nodes + edges,<br/>trust class, scope verdict"]
     merge --> score["score<br/>S2 engine, one score per node"]
     score --> emit["emit"]
@@ -351,8 +353,9 @@ flowchart LR
 Every node and edge carries **provenance** (which artifact, which source), a
 **trust class** (`declared` / `observed` / `discovered` / `inferred`, merged
 strongest-wins so an InternetDB port and a scanned port stay different facts), and
-a **scope verdict**. Measured: 9 812 rows → **6 817 nodes / 6 842 edges** in 0.8 s,
-an 8.58 MB `graph_state.json`.
+a **scope verdict**. Latest measured run (2026-12-09): 7 475 rows → **4 908 nodes /
+4 778 edges** in 1.2 s, an 8.28 MB `graph_state.json`; 452 nodes actively
+verified, 1 432 historical, 932 dead, 2 058 needs-review.
 
 The model is **deterministic by test** — two runs over the same artifacts produce
 byte-identical output. That is what makes it diffable, and it is the property the
@@ -393,10 +396,11 @@ flowchart TD
 ```
 
 **Graceful degrade is a contract, not a nicety.** With Redis down and no LLM key,
-a live run still completes and reports each cause. The graph seam always
-journals today: the pre-run schema was removed on 2026-09-19 (it was guessed
-before any run existed), so writes are recorded and `available` is False with
-that reason until the replacement is designed from `graph_state.json`.
+a live run still completes and reports each cause. The graph seam has a settled
+vocabulary and two snapshot writers (`graph_normalize --push-neo4j` for the asset
+model, `program_graph.py` for the scraper's program layer). The `GraphSink`
+offered to pipelines still journals rather than merges, so its `available` is
+False with that reason until the incremental writer is wired.
 
 ```
 "graph":      {"available": false, "reason": "ServiceUnavailable: ... 7687 refused"}
@@ -460,7 +464,7 @@ merging into one asset. CIDR host-bits are cleared so `103.53.44.7/22` and
 | `port_service_host` | `scan` | `ip` | packets are spent for addresses |
 | `asn_cidr` | `lookup` | `ip` | seed-keyed: only a new address makes a repeat pay |
 | `cloud_resource` | `harvest`, `probe` | `host`, `url` | candidates come from names and provider hosts in URLs/JS |
-| `url_endpoint` | *(none)* | — | all four sources are per-domain archives; its real second-pass generator is the S24 JS crawl, which does not exist |
+| `url_endpoint` | *(none)* | — | all four sources are per-domain archives; the S24 JS crawl and the form crawl read the same per-domain union, so a second pass over an unchanged union cannot add anything |
 | `graph_normalize` | `collect`, `merge`, `emit` | all kinds | 0.5–0.8 s, and the handoff must describe the final surface |
 
 ### 6.3 Stopping is a decision, and the reason is always named
@@ -536,8 +540,8 @@ the receipt and re-attempted nothing (17 distinct assets, one attempt each), and
 the time budget was never touched. Convergence is not free — round 2's
 permutation pass costs ~15 min by design — which is exactly why the gate and the
 receipt exist. On this small M365-hosted target the loop added 4 assets
-(~0.06 %); its value was the *proof* of exhaustion, and its recall case lives in
-the missing S24 JS crawl, not in more rounds of what already ran.
+(~0.06 %); its value was the *proof* of exhaustion, and its recall case lived in the S24 JS
+crawl (now built and wired), not in more rounds of what already ran.
 
 ---
 

@@ -27,6 +27,9 @@ Environment overrides
 ``STEALTH_QUARANTINE_TTL``                 seconds a quarantined scope stays out (3600)
 ``STEALTH_QUARANTINE_FAILURES``            failures before a scope is quarantined (3)
 ``STEALTH_PASSIVE_ONLY``                   ``1`` forces the whole run passive-only
+``STEALTH_PROXIES``                        comma-separated egress proxies, rotated per request
+``STEALTH_PROXY_FILE``                     file with one proxy URL per line (adds to the list)
+``STEALTH_PROXY_RETRIES``                  how many alternate egresses to try on failure (1)
 ========================================== ==========================================
 
 The defaults are not arbitrary; they are set *below* published detection
@@ -156,3 +159,52 @@ QUARANTINE_FAILURES = _env_int("STEALTH_QUARANTINE_FAILURES", 3)
 
 #: Hard operator override: refuse every active technique, regardless of state.
 PASSIVE_ONLY = _env_flag("STEALTH_PASSIVE_ONLY", False)
+
+
+# --------------------------------------------------------------------------- #
+# Egress diversity
+# --------------------------------------------------------------------------- #
+
+def _proxy_list() -> tuple[str, ...]:
+    """Proxy URLs from ``STEALTH_PROXIES`` plus ``STEALTH_PROXY_FILE``.
+
+    Order is preserved and duplicates are dropped, so the rotation is stable
+    across a run regardless of which channel a proxy arrived through.  An empty
+    list is the ordinary direct-egress case; nothing else in the layer treats a
+    missing proxy as an error.
+    """
+    values: list[str] = []
+    raw = os.getenv("STEALTH_PROXIES", "")
+    values.extend(item.strip() for item in raw.split(",") if item.strip())
+
+    path = os.getenv("STEALTH_PROXY_FILE", "").strip()
+    if path:
+        try:
+            text = Path(path).expanduser().read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        values.extend(
+            line.strip()
+            for line in text.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        )
+
+    seen: set[str] = set()
+    unique: list[str] = []
+    for value in values:
+        if value not in seen:
+            seen.add(value)
+            unique.append(value)
+    return tuple(unique)
+
+
+#: Egress proxies tried round-robin, one request each.  Empty means direct egress
+#: (the historical behaviour).  A target that blocks the host IP is the case this
+#: exists for: the same paced, identity-coherent request can leave through a
+#: different egress instead of exhausting the single exit node.
+PROXIES = _proxy_list()
+
+#: On a transport failure (or a 407 from the proxy itself), how many *alternate*
+#: proxies one request may try before it reports the failure.  ``0`` means the
+#: request is attempted once, through whichever proxy rotation selected.
+PROXY_RETRIES = _env_int("STEALTH_PROXY_RETRIES", 1)

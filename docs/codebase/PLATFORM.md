@@ -39,8 +39,8 @@ cli.py ─▶ runner.Runner
 | `lifecycle.py` | S11 | The loop that makes the model change when the world does: re-scoring with evidence staleness, pruning after N consecutive runs (archived to JSONL, never silently deleted), and appear/disappear/changed diffs against the previous run. Pure over `AssetRecord`s; `now` is a parameter. |
 | `enrich.py` | S13 | LLM classification — advisory only (it never changes scope or authorization), gate-checked, and key-optional: with no key `available=False` and every method answers "no opinion". Labels are taxonomy-shaped: `infra` / `app` / `admin` / `api` / `junk`. |
 | `observability.py` | S14 | The run registry (`runs.jsonl`, one row per run), per-stage metrics, and the DLQ surface behind `python -m service.recon_pipeline dlq`. Telemetry never takes a run down. |
-| `graph/` | — | The write seam, between schemas: the pre-run Neo4j schema (`schema.py`, `repository.py`, `client.py`) was **removed 2026-09-19** because it was designed before any recon run existed to check it against. `ingest.py` keeps only what live runs proved: `GraphSink` journals every offered write (identity + payload, schema-agnostic) and reports `available=False`; `replay` reports the debt instead of pretending. The replacement schema is to be designed from `graph_state.json` — the first converged run's observed 6 476 assets — before any code is written. |
-| `stealth/` | S12 | Spec §5.1 traffic shaping: coherent per-host identities, pacing with jitter/backoff/`Retry-After`, WAF + challenge detection, quarantine escalating to passive-only, per-resolver DNS volume budgeting, transports with a capability report. Direct mode only — no proxy pools, no CAPTCHA solving (see `stealth/README.md` §6). |
+| `graph/` | S1 | The graph seam with a settled vocabulary (`pipelines/graph_normalize/vocabulary.py`: ten kinds, twelve claim-typed edges, plus the program layer). `neo4j_backend.py` enforces the relationship whitelist and merges on canonical identity; `graph_normalize --push-neo4j` loads the asset snapshot and `program_graph.py` loads the scraper's program layer. `reader.py` is the read-only `GraphBackend` the vuln engine speaks. `ingest.py`'s `GraphSink` still journals every offered write and reports `available=False` — the incremental writer is the remaining piece. |
+| `stealth/` | S12 | Spec §5.1 traffic shaping: coherent per-host identities, pacing with jitter/backoff/`Retry-After`, WAF + challenge detection, quarantine escalating to passive-only, per-resolver DNS volume budgeting, transports with a capability report, and a static egress proxy pool (`STEALTH_PROXIES` / `STEALTH_PROXY_FILE`, rotated per request with bounded retries). No managed proxy health/geo, no CAPTCHA solving (see `stealth/README.md` §6). |
 | `common/` | — | Helpers extracted so pipelines stop importing each other: `canonicalize_host`, `read_jsonl`/`write_jsonl` (atomic), `env_flag`/`env_int`, the shared Docker runner, an HTTP+JSON helper, `REDIS_URL` parsing, and `config.py` (`TARGET` and friends from `.env`). |
 
 ## Graceful degrade
@@ -51,7 +51,7 @@ runner folds those into the run record's `degradations`, and the CLI's summary
 prints them. Measured on a live run of `qbsco.net` with both containers down:
 
 ```
-"graph":  {"available": false, "reason": "no graph schema is defined yet — writes are journaled for the future migration", "journaled": 0}
+"graph":  {"available": false, "reason": "offers are journaled; the incremental writer is not wired", "journaled": 0}
 "queue":  {"available": false, "reason": "TimeoutError: Timeout connecting to server", "spooled": 0}
 "cache":  {"available": false, …}
 "enrichment": {"available": false, "reason": "LLM_API_KEY not set"}
@@ -107,27 +107,26 @@ and the receipt is deliberately generic so they need no new mechanism.
   caller still answers it from what it happens to know, rather than from the
   receipt.
 - **S4's scraper half is trusted, not extended** — the program seam reads what
-  `ingest_program` persisted and no more: per-asset eligibility filtering
-  (`eligible_for_bounty`/`eligible_for_submission`) waits until the mapper
-  keeps those fields, and multi-platform connectors (Bugcrowd, Intigriti) are
-  a scraper-side change the seam does not need to know about.
+  `ingest_program` persisted. The mapper now persists
+  `eligible_for_bounty`/`eligible_for_submission` and `max_severity`, but the
+  seam does not filter on bounty-eligibility or cap effort by severity. Multi-
+  platform connectors (Bugcrowd, Intigriti) remain a scraper-side change.
 - **Shared/Redis-backed quarantine** — stealth quarantine state is a JSON file
   (stealth/README.md §6).
 - **Alerting sinks** for S14 (no external monitoring exists in this tree).
-- **The graph schema itself** — deliberately. The pre-run guess (20+ labels, a
-  CRUD repository, seed ingestion) was removed 2026-09-19; until a schema is
-  designed from `graph_state.json`, writes journal and nothing connects.
-  Typed writers and the `:Organization` anchor all belong to that discussion,
-  not to code written ahead of it. (Seed ingestion's *program* half now runs —
-  see `programs.py` above; the Postgres **scraper-side** feeding of program
-  data is unchanged.)
+- **The incremental graph writer** — the vocabulary and snapshot backends exist,
+  and `GraphSink` journals offers, but no path merges a pipeline's per-write
+  offers into Neo4j incrementally.
+- **Per-target artifact namespacing** — collector `output/` dirs and
+  `graph_state.json` are fixed paths, so multi-domain programs overwrite each
+  other (CONCERNS #9c).
 
 ## Evidence
 
 - `service/recon_pipeline/platform/{contract,registry,runner}.py`
 - `service/recon_pipeline/platform/{scoring,scope,dispatch,cache,queueing,lifecycle,enrich,observability}.py`
-- `service/recon_pipeline/platform/graph/ingest.py` (the sink; the removed
-  schema's last revision is in git history if the discussion wants it)
+- `service/recon_pipeline/platform/graph/{ingest,reader,neo4j_backend,program_graph}.py`
+  and `pipelines/graph_normalize/vocabulary.py`
 - `service/recon_pipeline/platform/stealth/*` and `stealth/README.md`
 - Live run: `python -m service.recon_pipeline run -t qbsco.net -p asn_cidr`
 - Live run of the scoring pass: `python -m service.recon_pipeline run -t qbsco.net -p graph_normalize`

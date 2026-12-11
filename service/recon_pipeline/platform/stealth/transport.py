@@ -69,6 +69,8 @@ class Response:
     error: str | None = None
     seconds: float = 0.0
     transport: str = ""
+    #: The egress this response came back through (empty = direct egress).
+    proxy: str = ""
 
     @property
     def ok(self) -> bool:
@@ -85,6 +87,8 @@ class Capabilities:
     header_order: bool
     keepalive: bool
     caveats: tuple[str, ...] = ()
+    #: How many egress proxies this run may rotate through (0 = direct egress).
+    proxies: int = 0
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -93,10 +97,49 @@ class Capabilities:
             "http2": self.http2,
             "header_order": self.header_order,
             "keepalive": self.keepalive,
+            "proxies": self.proxies,
         }
         if self.caveats:
             payload["caveats"] = list(self.caveats)
         return payload
+
+
+class ProxyPool:
+    """Round-robin egress proxies, with a bounded retry window per request.
+
+    The contract is deliberately small: for every send, :meth:`attempts` returns
+    the sequence of egresses to try, starting at the next proxy in rotation and
+    advancing the rotation by exactly one.  With no proxies the sequence is
+    ``[None]`` — direct egress — so callers do not branch on availability.
+    """
+
+    def __init__(self, proxies: tuple[str, ...] | list[str] = ()) -> None:
+        self.proxies: tuple[str, ...] = tuple(
+            proxy for proxy in (str(item).strip() for item in proxies) if proxy
+        )
+        self._index = 0
+
+    def __len__(self) -> int:
+        return len(self.proxies)
+
+    def attempts(self, retries: int) -> list[str | None]:
+        if not self.proxies:
+            return [None]
+        count = 1 + max(0, int(retries))
+        count = min(count, len(self.proxies))
+        chosen = [
+            self.proxies[(self._index + offset) % len(self.proxies)]
+            for offset in range(count)
+        ]
+        self._index = (self._index + 1) % len(self.proxies)
+        return chosen
+
+
+def _proxy_map(proxy: str | None) -> dict[str, str] | None:
+    """The ``proxies=`` argument a backend expects, or ``None`` for direct."""
+    if not proxy:
+        return None
+    return {"http": proxy, "https": proxy}
 
 
 class Transport(Protocol):
@@ -117,35 +160,52 @@ class CurlCffiTransport:
     """Full-stack browser impersonation via ``curl_cffi`` when it is installed."""
 
     name = CURL_CFFI
-    capabilities = Capabilities(
-        name=CURL_CFFI,
-        tls_impersonation=True,
-        http2=True,
-        header_order=True,
-        keepalive=True,
-        caveats=(
-            "impersonation profile supplies the user agent and header set; changing them "
-            "individually would break the ordering the profile exists to reproduce",
-        ),
-    )
 
-    def __init__(self, *, timeout: float = 10.0, verify: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        timeout: float = 10.0,
+        verify: bool = True,
+        proxies: tuple[str, ...] | list[str] = (),
+        proxy_retries: int = 1,
+    ) -> None:
         from curl_cffi import requests as curl_requests  # imported lazily: optional dependency
 
         self._module = curl_requests
         self.timeout = timeout
         self.verify = verify
-        self._sessions: dict[str, Any] = {}
+        self._proxy_pool = ProxyPool(proxies)
+        self.proxy_retries = proxy_retries
+        self._sessions: dict[tuple[str, str | None], Any] = {}
 
-    def _session(self, identity: BrowserIdentity):
-        session = self._sessions.get(identity.impersonate)
+    @property
+    def capabilities(self) -> Capabilities:
+        # ``capabilities`` is a class attribute on the other transports; here the
+        # proxy count is per instance, so the report must come from the instance.
+        return Capabilities(
+            name=CURL_CFFI,
+            tls_impersonation=True,
+            http2=True,
+            header_order=True,
+            keepalive=True,
+            caveats=(
+                "impersonation profile supplies the user agent and header set; changing them "
+                "individually would break the ordering the profile exists to reproduce",
+            ),
+            proxies=len(self._proxy_pool),
+        )
+
+    def _session(self, identity: BrowserIdentity, proxy: str | None):
+        key = (identity.impersonate, proxy)
+        session = self._sessions.get(key)
         if session is None:
             session = self._module.Session(
                 impersonate=identity.impersonate,
                 timeout=self.timeout,
                 verify=self.verify,
+                proxies=_proxy_map(proxy),
             )
-            self._sessions[identity.impersonate] = session
+            self._sessions[key] = session
         return session
 
     def send(self, request: Request, *, identity: BrowserIdentity | None = None) -> Response:
@@ -155,29 +215,53 @@ class CurlCffiTransport:
         if request.referer:
             headers["referer"] = request.referer
         headers.update(request.headers)
-        try:
-            response = self._session(identity).request(
-                request.method,
-                request.url,
-                headers=headers or None,
-                allow_redirects=True,
-            )
-        except Exception as exc:  # noqa: BLE001 - network stack raises many types
+
+        last: Response | None = None
+        attempts = self._proxy_pool.attempts(self.proxy_retries)
+        for index, proxy in enumerate(attempts):
+            attempt_started = time.monotonic()
+            try:
+                response = self._session(identity, proxy).request(
+                    request.method,
+                    request.url,
+                    headers=headers or None,
+                    allow_redirects=True,
+                )
+            except Exception as exc:  # noqa: BLE001 - network stack raises many types
+                last = Response(
+                    url=request.url,
+                    error=f"{type(exc).__name__}: {exc}",
+                    seconds=time.monotonic() - attempt_started,
+                    transport=self.name,
+                    proxy=proxy or "",
+                )
+                if index + 1 < len(attempts):
+                    log.warning("egress %s failed (%s); trying the next proxy", proxy, last.error)
+                continue
+            if proxy and int(response.status_code) == 407:
+                last = Response(
+                    url=request.url,
+                    status=int(response.status_code),
+                    error="proxy authentication required (407)",
+                    seconds=time.monotonic() - attempt_started,
+                    transport=self.name,
+                    proxy=proxy,
+                )
+                if index + 1 < len(attempts):
+                    log.warning("egress %s rejected the request (407); trying the next proxy", proxy)
+                continue
+            body = response.text if len(response.content) <= 64_000 else ""
             return Response(
-                url=request.url,
-                error=f"{type(exc).__name__}: {exc}",
+                url=str(response.url),
+                status=int(response.status_code),
+                headers={str(k): str(v) for k, v in response.headers.items()},
+                body=body,
                 seconds=time.monotonic() - started,
                 transport=self.name,
+                proxy=proxy or "",
             )
-        body = response.text if len(response.content) <= 64_000 else ""
-        return Response(
-            url=str(response.url),
-            status=int(response.status_code),
-            headers={str(k): str(v) for k, v in response.headers.items()},
-            body=body,
-            seconds=time.monotonic() - started,
-            transport=self.name,
-        )
+        assert last is not None
+        return last
 
     def close(self) -> None:
         for session in self._sessions.values():
@@ -198,26 +282,40 @@ class RequestsTransport:
     """
 
     name = REQUESTS
-    capabilities = Capabilities(
-        name=REQUESTS,
-        tls_impersonation=False,
-        http2=False,
-        header_order=True,
-        keepalive=True,
-        caveats=(
-            "Python TLS stack: JA3/JA4 will not match a browser (install curl_cffi to fix)",
-            "HTTP/1.1 only",
-        ),
-    )
 
-    def __init__(self, *, timeout: float = 10.0, verify: bool = True, pool_size: int = 4) -> None:
+    def __init__(
+        self,
+        *,
+        timeout: float = 10.0,
+        verify: bool = True,
+        pool_size: int = 4,
+        proxies: tuple[str, ...] | list[str] = (),
+        proxy_retries: int = 1,
+    ) -> None:
         import requests
 
         self._module = requests
         self.timeout = timeout
         self.verify = verify
         self.pool_size = pool_size
+        self._proxy_pool = ProxyPool(proxies)
+        self.proxy_retries = proxy_retries
         self._sessions: dict[str, Any] = {}
+
+    @property
+    def capabilities(self) -> Capabilities:
+        return Capabilities(
+            name=REQUESTS,
+            tls_impersonation=False,
+            http2=False,
+            header_order=True,
+            keepalive=True,
+            caveats=(
+                "Python TLS stack: JA3/JA4 will not match a browser (install curl_cffi to fix)",
+                "HTTP/1.1 only",
+            ),
+            proxies=len(self._proxy_pool),
+        )
 
     def _session(self, identity: BrowserIdentity):
         session = self._sessions.get(identity.name)
@@ -260,30 +358,55 @@ class RequestsTransport:
     def send(self, request: Request, *, identity: BrowserIdentity | None = None) -> Response:
         identity = identity or IdentityPool().for_host(request.host)
         started = time.monotonic()
-        try:
-            response = self._session(identity).request(
-                request.method,
-                request.url,
-                headers=self._headers(request) or None,
-                timeout=self.timeout,
-                verify=self.verify,
-                allow_redirects=True,
-            )
-        except Exception as exc:  # noqa: BLE001 - network stack raises many types
+
+        last: Response | None = None
+        attempts = self._proxy_pool.attempts(self.proxy_retries)
+        for index, proxy in enumerate(attempts):
+            attempt_started = time.monotonic()
+            try:
+                response = self._session(identity).request(
+                    request.method,
+                    request.url,
+                    headers=self._headers(request) or None,
+                    timeout=self.timeout,
+                    verify=self.verify,
+                    allow_redirects=True,
+                    proxies=_proxy_map(proxy),
+                )
+            except Exception as exc:  # noqa: BLE001 - network stack raises many types
+                last = Response(
+                    url=request.url,
+                    error=f"{type(exc).__name__}: {exc}",
+                    seconds=time.monotonic() - attempt_started,
+                    transport=self.name,
+                    proxy=proxy or "",
+                )
+                if index + 1 < len(attempts):
+                    log.warning("egress %s failed (%s); trying the next proxy", proxy, last.error)
+                continue
+            if proxy and int(response.status_code) == 407:
+                last = Response(
+                    url=request.url,
+                    status=int(response.status_code),
+                    error="proxy authentication required (407)",
+                    seconds=time.monotonic() - attempt_started,
+                    transport=self.name,
+                    proxy=proxy,
+                )
+                if index + 1 < len(attempts):
+                    log.warning("egress %s rejected the request (407); trying the next proxy", proxy)
+                continue
             return Response(
-                url=request.url,
-                error=f"{type(exc).__name__}: {exc}",
+                url=response.url,
+                status=response.status_code,
+                headers={str(k): str(v) for k, v in response.headers.items()},
+                body=response.text if len(response.content) <= 64_000 else "",
                 seconds=time.monotonic() - started,
                 transport=self.name,
+                proxy=proxy or "",
             )
-        return Response(
-            url=response.url,
-            status=response.status_code,
-            headers={str(k): str(v) for k, v in response.headers.items()},
-            body=response.text if len(response.content) <= 64_000 else "",
-            seconds=time.monotonic() - started,
-            transport=self.name,
-        )
+        assert last is not None
+        return last
 
     def close(self) -> None:
         for session in self._sessions.values():
@@ -315,11 +438,18 @@ def curl_cffi_available() -> bool:
     return True
 
 
-def select_transport(*, timeout: float = 10.0, prefer: str = "auto") -> Selection:
+def select_transport(
+    *,
+    timeout: float = 10.0,
+    prefer: str = "auto",
+    proxies: tuple[str, ...] | list[str] = (),
+    proxy_retries: int = 1,
+) -> Selection:
     """Pick the strongest available transport.
 
     ``prefer`` may pin a backend (``curl_cffi``/``requests``) for testing and for
     environments that must not install extras; ``auto`` takes the best available.
+    ``proxies`` is the round-robin egress pool (empty = direct egress).
     """
     installed: list[str] = []
     if curl_cffi_available():
@@ -330,17 +460,29 @@ def select_transport(*, timeout: float = 10.0, prefer: str = "auto") -> Selectio
         if prefer == CURL_CFFI:
             if not curl_cffi_available():
                 raise RuntimeError("curl_cffi requested but not installed")
-            return Selection(CurlCffiTransport(timeout=timeout), "pinned by caller", tuple(installed))
-        return Selection(RequestsTransport(timeout=timeout), "pinned by caller", tuple(installed))
+            return Selection(
+                CurlCffiTransport(
+                    timeout=timeout, proxies=proxies, proxy_retries=proxy_retries
+                ),
+                "pinned by caller",
+                tuple(installed),
+            )
+        return Selection(
+            RequestsTransport(
+                timeout=timeout, proxies=proxies, proxy_retries=proxy_retries
+            ),
+            "pinned by caller",
+            tuple(installed),
+        )
 
     if curl_cffi_available():
         return Selection(
-            CurlCffiTransport(timeout=timeout),
+            CurlCffiTransport(timeout=timeout, proxies=proxies, proxy_retries=proxy_retries),
             "curl_cffi installed: real ClientHello, HTTP/2 frames and header order",
             tuple(installed),
         )
     return Selection(
-        RequestsTransport(timeout=timeout),
+        RequestsTransport(timeout=timeout, proxies=proxies, proxy_retries=proxy_retries),
         "curl_cffi not installed: ordered headers and keep-alive only, TLS fingerprint is Python",
         tuple(installed),
     )

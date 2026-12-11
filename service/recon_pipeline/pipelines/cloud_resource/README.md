@@ -108,5 +108,5 @@ sanitized**: S3 3–63 `[a-z0-9.-]`; Azure 3–24 lowercase alnum; GCS 3–63
   was next, phases.
 - `../subdomain_domain_wildcards/README.md` — the CNAME records this reads.
 - `../url_endpoint/README.md` — the URL/JS/endpoint artifacts this reads.
-- `../graph_normalize/README.md` — the consumer that will carry
-  `CloudResource` nodes once its vocabulary grows a kind for them.
+- `../graph_normalize/README.md` — the consumer that carries `cloud` nodes and
+  their `cname_points_to` edges into `graph_state.json`.

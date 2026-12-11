@@ -707,7 +707,7 @@ those two is a guess. Against the eligibility matrix in §6.5:
 | `server_stores_input` | no — no submit-then-read-back |
 | `access_differs_by_session` | no — one identity only |
 
-Five of the eight techniques therefore produce **zero arms from a
+Most of the registered techniques therefore produce **zero arms from a
 graph-seeded run** regardless of how many techniques exist. `--surface
 ...;capability=` is how an operator reaches them today, by hand.
 

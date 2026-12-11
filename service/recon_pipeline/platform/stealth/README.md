@@ -153,6 +153,8 @@ editing to tune.
 | `STEALTH_DNS_SHUFFLE` / `STEALTH_DNS_SEED` | `1` / target | Candidate-order shuffling |
 | `STEALTH_QUARANTINE_TTL` / `_FAILURES` | `3600` / `3` | Cooldown and repeat threshold |
 | `STEALTH_QUARANTINE_FILE` | stage `output/quarantine.json` | Where quarantine persists |
+| `STEALTH_PROXIES` / `STEALTH_PROXY_FILE` | *(direct)* | Round-robin egress pool, inline or one per line |
+| `STEALTH_PROXY_RETRIES` | `1` | Alternate egresses tried on a transport failure or 407 |
 | `ACTIVE_STEALTH` | `1` | Stage-level switch for the whole layer |
 | `ACTIVE_HTTP_IMPERSONATE` | `1` | `httpx -tlsi` on the HTTP probe |
 
@@ -183,9 +185,12 @@ take, instead of quietly exceeding the threshold or quietly dropping names.
 
 ## 6. What this layer does **not** do
 
-* **No proxies, and no identity spoofing.** Requests come from this host's IP.
-  Pools, rotation and health scoring are the spec's next step (§5.1) and would
-  slot in behind `transport.py` without touching callers.
+* **A static proxy pool, not a managed one.** Requests leave through this
+  host's IP by default; configuring `STEALTH_PROXIES` (or `STEALTH_PROXY_FILE`)
+  rotates them per request and retries a failure on the next egress. What is not
+  built is proxy *procurement*, health scoring, geo selection, and session
+  affinity beyond the per-identity reuse. There is no IP spoofing; the transport
+  never claims otherwise.
 * **No CAPTCHA solving.** A challenge is treated as a stop signal — solving them
   is a different activity with a different authorization posture.
 * **`curl_cffi` is optional and, in this environment, not installed.** The

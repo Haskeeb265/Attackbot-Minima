@@ -86,8 +86,9 @@ Environment: `ASN_RIPESTAT_ENABLED`, `ASN_RDAP_ENABLED`, `ASN_MAX_PREFIXES_PER_A
 
 - **Per-prefix RDAP sweeps** (P3) — allocation facts for every announced
   prefix, not just the seed; wants a rate budget before it is polite.
-- **Graph writes** (`ASN`/`CIDR` nodes, `BELONGS_TO_ASN`/`ANNOUNCED_BY` edges)
-  — file-only like every sibling today.
+- **Incremental graph writes** (`ASN`/`CIDR` nodes,
+  `BELONGS_TO_ASN`/`ANNOUNCED_BY` edges) — the collector is file-only; the
+  model reaches Neo4j through `graph_normalize --push-neo4j`.
 - **Peer-ASN expansion** (RIPEstat `asn-neighbours`) — unbounded for Tier-1
   seeds; needs scoring.
 

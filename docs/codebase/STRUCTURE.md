@@ -142,7 +142,7 @@ Attackbot-Minimal/
 │
 ├── tests/
 │   ├── conftest.py             # makes the repo root importable for pytest
-│   ├── recon/                  # hermetic suite (1 373 tests) — no Docker, DNS or network
+│   ├── recon/                  # ~1 554 tests — mostly hermetic; a few live-source tests use the host
 │   └── scraper/                # live-PostgreSQL scripts; one real pytest test (skips without its fixture)
 │
 ├── docs/                       # see docs/README.md for the map
@@ -166,9 +166,8 @@ Attackbot-Minimal/
 | `.../url_endpoint/main.py` | URL/endpoint pipeline (all stages) | `python -m ...url_endpoint.main -t <target>` |
 | `.../asn_cidr/main.py` | ASN/CIDR network-ownership discovery (never scans) | `python -m ...asn_cidr.main -t <target>` |
 | `.../cloud_resource/main.py` | Storage-bucket discovery: sibling artifacts → candidates → provider probes (never the target) | `python -m ...cloud_resource.main -t <target>` |
-| `.../graph_normalize/main.py` | The asset model: four artifacts → scored nodes + edges, and `graph_state.json` for the vulnerability finder (no DB writes) | `python -m ...graph_normalize.main -t <target>` |
-| `run_recon.py` | Every pipeline + combined report | `python run_recon.py -t <target>` |
-| `tests/recon/test_repository.py` | *removed 2026-09-19 with the pre-run schema it tested* | — |
+| `.../graph_normalize/main.py` | The asset model: five collectors' artifacts → scored nodes + edges and `graph_state.json`; `--push-neo4j` loads the same document into Neo4j | `python -m ...graph_normalize.main -t <target>` |
+| `run_recon.py` | The five collector pipelines + combined report (does not run `graph_normalize`) | `python run_recon.py -t <target>` |
 
 Every recon CLI supports `--help`, and `--list` where there is something to list
 (sources, engines, tools, generators).
@@ -196,9 +195,11 @@ Every recon CLI supports `--help`, and `--list` where there is something to list
   pipeline runs through (context → stages → per-stage report → run record).
 - `service/recon_pipeline/platform/graph/reader.py` + `tools.py` — read side: `GraphBackend` seam, indexed JSON-file backend, token-budgeted views; the vuln engine consumes the graph through these, a Neo4j backend can slot in without changing the interface
 - `service/recon_pipeline/platform/graph/neo4j_backend.py` — the first non-file backend: same protocol in Cypher, upsert-by-identity (`first_seen` write-once, `last_seen` ratchet), relationship types whitelist-validated against the settled vocabulary, `load_snapshot()` for the migration, `Neo4jUnavailable` degradation
-- `service/recon_pipeline/platform/graph/repository.py` — all graph I/O; labels are always
-  a **list**, and writes go through `MERGE` on identity properties
-  (see `docs/recon_docs/graph_crud_contract.md` — superseded 2026-09-19 with the pre-run schema; kept for reference).
+- `service/recon_pipeline/platform/graph/{neo4j_backend,program_graph}.py` — graph I/O:
+  nodes merge on `kind:identity`, relationship types are whitelist-validated against
+  the settled vocabulary, and `first_seen`/`last_seen` follow the documented merge
+  semantics (see `docs/recon_docs/graph_crud_contract.md`). `ingest.py` journals
+  offers for the not-yet-wired incremental writer.
 - `.../active/tools.py` — the tool registry: images, pure argument builders and
   the shared Docker runner. The only place that knows a tool's command line.
 - `.../passive/sources.py`, `.../active/wordlist.py`, `.../active/resolve.py`,
@@ -213,7 +214,7 @@ Every recon CLI supports `--help`, and `--list` where there is something to list
 
 - File tree: `find`/`git ls-files` over the repo (see the pipeline READMEs for the
   stage internals)
-- `main.py`, `service/scraper/ingest.py`, `service/recon_pipeline/platform/graph/repository.py`
+- `main.py`, `service/scraper/ingest.py`, `service/recon_pipeline/platform/graph/neo4j_backend.py`
 - `service/recon_pipeline/{cli.py,__main__.py,README.md}` and
   `service/recon_pipeline/platform/{contract,registry,runner}.py`
 - `db/repos/` (four modules), `db/migrations/versions/` (0001–0003)

@@ -45,32 +45,33 @@ Primary store for scraped program data. `postgres:16-alpine`, container
 
 ## Neo4j
 
-**Planned again — by choice this time.** The container (`neo4j:latest`
-Community, `neo4j_db`, Bolt on `7687`, browser on `7474`, credentials from
-`NEO4J_*`) and the driver dependency remain, but the pre-run schema was
-**removed on 2026-09-19**: its 20+ labels and CRUD repository were designed
-from the plan *before* the first recon run existed, so every shape in it was a
-guess. The first converged run then produced `graph_state.json` (6 476 assets
-of observed reality), and the replacement schema will be designed *from* that
-document in a dedicated discussion before any code is written.
+**Built for snapshots; incremental writes still missing.** The container
+(`neo4j:latest` Community, `neo4j_db`, Bolt on `7687`, browser on `7474`,
+credentials from `NEO4J_*`) and the driver dependency are used. The pre-run
+schema was **removed on 2026-09-19** — its 20+ labels and CRUD repository were
+designed from the plan before the first recon run existed — and replaced by the
+settled vocabulary in `pipelines/graph_normalize/vocabulary.py`, which came
+*from* observed output.
 
 What exists today in `service/recon_pipeline/platform/graph/`:
 
-- **`ingest.py`** — `GraphSink`, the only graph object a pipeline sees. With no
-  schema it journals every offered write (canonical identity + payload, written
-  schema-agnostically so the future migration can replay them) and reports
-  `available=False` with that reason. `replay_journal()` refuses to pretend:
-  it reports the debt and returns 0.
-- **Nothing else.** `client.py`/`repository.py`/`schema.py` and the live-Neo4j
-  `tests/recon/test_repository.py` were removed with the guess. Connection
-  details (`NEO4J_*`) are still in `config.py` for the rebuild.
+- **`ingest.py`** — `GraphSink`, the only graph object a pipeline sees. It
+  journals every offered write (canonical identity + payload) and reports
+  `available=False`; the incremental writer is the missing piece.
+- **Snapshot writers.** `neo4j_backend.py` merges `graph_state.json` on canonical
+  identity under the vocabulary whitelist (`graph_normalize --push-neo4j`), and
+  `program_graph.py` writes the scraper's program layer. `reader.py` is the
+  read-only backend the vuln engine's tool layer speaks. Connection details
+  (`NEO4J_*`) are in `config.py`.
 
 ## Redis
 
-**Planned, not integrated.** `config.py` exposes `REDIS_URL`
-(default `redis://localhost:6379/0`), but no client library is installed, no code
-connects, and there is no Redis service in `docker-compose.yml`. It belongs to
-plan stages S8 (hot cache) and S9 (queue topology).
+**Built, not provisioned.** `config.py` exposes `REDIS_URL`
+(default `redis://localhost:6379/0`) and `platform/cache.py` /
+`platform/queueing.py` use it (hot scores, membership, streams, DLQ). Both
+degrade cleanly when Redis is absent, and `docker-compose.yml` still has no Redis
+service, so a default run reports `available=False` and spools locally. The
+consumer/worker pool that would drain `asm:stream:*` is not built.
 
 ## Recon external sources
 

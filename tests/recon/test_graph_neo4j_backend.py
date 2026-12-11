@@ -206,6 +206,23 @@ def test_top_by_score_passes_filters_as_parameters(monkeypatch: pytest.MonkeyPat
     assert params == {"band": "core", "kind": "domain", "min_score": 90, "limit": 5}
 
 
+def test_parameterised_urls_uses_the_settled_relationship_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend, driver = _backend_with(
+        monkeypatch, {"RETURN DISTINCT n": [{"n": _asset_node()}]}
+    )
+
+    rows = backend.parameterised_urls(limit=7, min_score=10)
+
+    assert rows[0]["id"] == "domain:acme.test"
+    query, params = driver.log[0]
+    # The relationship name comes from the vocabulary, never a call-site string.
+    assert "OBSERVED_PARAMETER" in query
+    assert "n.kind = 'url'" in query
+    assert params == {"min_score": 10, "limit": 7}
+
+
 def test_search_uses_lowercase_contains_and_guards_empty(monkeypatch: pytest.MonkeyPatch) -> None:
     backend, driver = _backend_with(
         monkeypatch, {"CONTAINS $q": [{"n": _asset_node()}]}

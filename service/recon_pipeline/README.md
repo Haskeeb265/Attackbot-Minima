@@ -16,7 +16,7 @@ service/recon_pipeline/
     ├── url_endpoint/                 // archives → URLs/endpoints/parameters
     ├── asn_cidr/                     // addresses → ASNs/CIDRs (discovery only)
     ├── cloud_resource/               // artifacts + brand shapes → buckets + dangling refs
-    └── graph_normalize/              // the collectors' artifacts → one node/edge model (file-only)
+    └── graph_normalize/              // the collectors' artifacts → one node/edge model (files; --push-neo4j to load)
 ```
 
 ## Running
@@ -56,7 +56,7 @@ rules, the same child-process channels as `--program`. An ambiguous file
 accident.
 
 Dependency order comes from each manifest's declared `consumes`, so
-`graph_normalize` — which consumes the four collector pipelines — always runs
+`graph_normalize` — which consumes all five collector pipelines — always runs
 last, whether it was named explicitly or discovered as part of a full run.
 
 `run` writes `output/runs/<target>/<stamp>/{summary.json,stages/<pipeline>/<stage>.json}`
@@ -73,11 +73,10 @@ new engagement starts with an empty one, which is what keeps a fresh look at the
 same target from being pre-empted by "we already saw that".
 
 Every platform service degrades instead of failing a run: without Redis the
-cache is a no-op and the queue spools locally; the graph sink journals to disk
-while no schema exists (the pre-run schema was removed 2026-09-19 so the next
-one can be designed from observed runs — `replay` reports the debt); without an
-LLM key enrichment is unavailable. The run report carries each degradation with
-its reason.
+cache is a no-op and the queue spools locally; the graph sink journals offers
+to disk (the vocabulary and snapshot loaders exist, but the incremental writer
+is not wired — `replay` reports the debt); without an LLM key enrichment is
+unavailable. The run report carries each degradation with its reason.
 
 ## Adding a pipeline = adding a folder
 
@@ -194,7 +193,7 @@ loop and five re-asks of the same question:
 | `port_service_host` | `scan` | new addresses appeared; they have not been scanned |
 | `asn_cidr` | `lookup` | seed-keyed: RIPEstat/RDAP answer about the addresses and orgs asked about, so a repeat pays exactly when the address set grew |
 | `cloud_resource` | `harvest`, `probe` | frontier-driven by construction: candidates are harvested from the siblings' artifacts and brand shapes |
-| `url_endpoint` | — | every source is queried **per domain** (Wayback `matchType=domain`, Common Crawl's per-domain index, urlscan, `gau`), so a second pass asks the same question of the same archive; its real second-pass generator is the JS crawl (S24), which does not exist yet |
+| `url_endpoint` | — | every source is queried **per domain** (Wayback `matchType=domain`, Common Crawl's per-domain index, urlscan, `gau`), so a second pass asks the same question of the same archive; its JS crawl (S24) and form crawl read that same union, so an unchanged union cannot produce new input |
 | `graph_normalize` | `collect`, `merge`, `emit` | free file reading (0.5–0.8 s), and the handoff document must describe the surface as it *ended up* |
 
 **A round only pays for what is new.** `repeat_on` gates each repeat pipeline on

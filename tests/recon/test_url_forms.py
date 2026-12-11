@@ -288,6 +288,36 @@ def test_the_stage_appends_to_parameters_jsonl_and_edits_nothing(tmp_path: Path)
     assert (tmp_path / FORMS_REPORT_FILE).is_file()
 
 
+def test_the_stage_fetches_through_the_run_identity_not_a_bare_urllib_call(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The default fetcher is the stealth session's, and that is load-bearing.
+
+    Measured against the target on 2026-12-10: ``Python-urllib/3.x`` was refused
+    with 403 on every page while a browser UA returned 200. A stage that fell
+    back to a bare urllib call would therefore report zero rows *and* look
+    healthy, so the wiring — not just the parser — is pinned here.
+    """
+    from service.recon_pipeline.pipelines.url_endpoint import main as stage
+
+    used: list[object] = []
+
+    def fake_default(session=None):
+        used.append(session)
+        return lambda url: (200, CONTACT_FORM)
+
+    monkeypatch.setattr(stage, "_default_js_fetcher", fake_default)
+    _write_urls(
+        tmp_path,
+        [{"host": "acme.test", "kind": "page", "path": "/contact", "url": PAGE}],
+    )
+
+    report = run_forms_stage(output_dir=tmp_path, enabled=True)
+
+    assert used == [None]
+    assert report["counts"]["form_rows"] == 4
+
+
 def test_a_disabled_stage_writes_an_honest_report_and_touches_no_artifact(
     tmp_path: Path,
 ) -> None:
@@ -384,3 +414,18 @@ def test_the_run_row_cap_is_counted_not_silent() -> None:
     # Under the cap nothing is refused.
     assert counts["form_rows_capped"] == 0
     assert counts["form_rows"] == len(rows) > 0
+
+
+def test_the_contract_exposes_every_stage_it_actually_runs() -> None:
+    """The manifest is what the platform runner reads; a stage it does not
+    declare cannot run through the canonical CLI, however implemented it is."""
+    from service.recon_pipeline.pipelines.url_endpoint.contract import MANIFEST
+
+    assert MANIFEST.stage_names() == (
+        "passive",
+        "extract",
+        "jscrawl",
+        "forms",
+        "validate",
+    )
+    assert MANIFEST.passive_only is False
